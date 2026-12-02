@@ -127,12 +127,18 @@ jobs:
               cmake -S . -B build-s390x -DCMAKE_BUILD_TYPE=Release \
                 -DIGNAME_WERROR=ON
               cmake --build build-s390x --parallel --target \
-                igname_suite igname_unit igname_json
+                igname_suite igname_unit igname_emit igname_json
               ctest --test-dir build-s390x --output-on-failure'
 
   fuzz:
-    name: Fuzz (libFuzzer, 2 minutes)
+    name: Fuzz (libFuzzer, ${{ matrix.target }}, 2 minutes)
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # igname_fuzz: the parser, and the parse -> emit -> parse round trip.
+        # igname_fuzz_emit: sequences of emitter API calls.
+        target: [igname_fuzz, igname_fuzz_emit]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -141,18 +147,23 @@ jobs:
       - name: Build
         run: |
           CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target igname_fuzz
+          cmake --build build --target "${{ matrix.target }}"
       - name: Fuzz
         run: |
           mkdir -p corpus seeds artifacts
-          find test/yaml-test-suite -name in.yaml | while read -r f; do
-            cp "$f" "seeds/$(echo "$f" | tr '/' '_')"
-          done
-          ./build/igname_fuzz -max_total_time=120 -timeout=10 -max_len=4096 \
-            -dict=test/yaml.dict -artifact_prefix=artifacts/ corpus seeds
+          if [ "${{ matrix.target }}" = igname_fuzz ]; then
+            find test/yaml-test-suite -name in.yaml | while read -r f; do
+              cp "$f" "seeds/$(echo "$f" | tr '/' '_')"
+            done
+            args=(-max_len=4096 -dict=test/yaml.dict)
+          else
+            args=(-max_len=512)
+          fi
+          "./build/${{ matrix.target }}" -max_total_time=120 -timeout=10 \
+            "${args[@]}" -artifact_prefix=artifacts/ corpus seeds
       - name: Upload crashing inputs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: fuzz-artifacts
+          name: fuzz-artifacts-${{ matrix.target }}
           path: artifacts/

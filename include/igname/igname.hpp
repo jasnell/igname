@@ -33,7 +33,7 @@
 //                            ("fast_float/fast_float.h")
 //    Without them, portable fallbacks are used (std::from_chars for floats
 //    where the standard library provides it, strtod otherwise; define
-//    IGNAME_NO_FROM_CHARS to force strtod).
+//    IGNAME_NO_FROM_CHARS to force strtod, and snprintf in the emitter).
 
 #ifndef IGNAME_IGNAME_HPP_
 #define IGNAME_IGNAME_HPP_
@@ -798,24 +798,87 @@ class Parser {
   }
 
   // Skips a flow collection on the current line, starting at its opening
-  // bracket. Returns nullptr if it does not end on this line.
+  // bracket. Returns nullptr if it does not end on this line. Tracks whether
+  // the scan is inside a plain scalar, where quotes and ':' are ordinary
+  // characters ("[a 'b, -'c', :'d']" holds no quoted scalars).
   const char* SkipFlowInLine(const char* q, const char* limit) const {
     int depth = 0;
-    for (;;) {
-      while (q < limit && !Has(*q, kFlowSkipStop)) ++q;
-      if (q >= limit || *q == '\n') break;
+    bool plain = false;     // inside a plain scalar
+    bool json_end = false;  // after a quoted scalar or a collection
+    while (q < limit) {
+      if (plain) {
+        // Spaces do not end a plain scalar; ':', '#', flow indicators,
+        // quotes and line breaks need a look.
+        while (q < limit && !Has(*q, kPlainStopFlow | kFlowSkipStop)) ++q;
+        if (q >= limit) break;
+      }
       const char c = *q;
-      if (c == '[' || c == '{') {
-        ++depth;
-      } else if (c == ']' || c == '}') {
-        if (--depth == 0) return q + 1;
-      } else if ((c == '"' || c == '\'') &&
-                 (IsWhite(q[-1]) || IsFlowIndicator(q[-1]) || q[-1] == ':')) {
+      switch (c) {
+        case ' ':
+        case '\t':
+          ++q;
+          continue;
+        case '\n':
+          return nullptr;
+        case '[':
+        case '{':
+          ++depth;
+          plain = json_end = false;
+          ++q;
+          continue;
+        case ']':
+        case '}':
+          if (--depth == 0) return q + 1;
+          plain = false;
+          json_end = true;
+          ++q;
+          continue;
+        case ',':
+          plain = json_end = false;
+          ++q;
+          continue;
+        case '#':
+          if (IsWhite(q[-1])) return nullptr;  // a comment
+          break;
+        case ':': {
+          const char next = q + 1 < limit ? q[1] : '\n';
+          if (json_end || IsWhite(next) || next == '\n' ||
+              IsFlowIndicator(next)) {
+            plain = json_end = false;  // a value indicator
+            ++q;
+            continue;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      if (plain) {  // a quote or ':' inside a plain scalar
+        ++q;
+        continue;
+      }
+      // The start of a node.
+      json_end = false;
+      if (c == '"' || c == '\'') {
         q = SkipQuotedInLine(q, limit);
         if (!q) return nullptr;
+        json_end = true;
         continue;
-      } else if (c == '#' && IsWhite(q[-1])) {
-        return nullptr;
+      }
+      const char next = q + 1 < limit ? q[1] : '\n';
+      if (c == '!' && next == '<') {  // a verbatim tag may hold '[' ']'
+        q += 2;
+        while (q < limit && *q != '>' && *q != '\n') ++q;
+        if (q < limit && *q == '>') ++q;
+        continue;
+      }
+      if (c == '&' || c == '!' || c == '*') {  // properties, aliases
+        ++q;
+        while (q < limit && !Has(*q, kAnchorStop)) ++q;
+        continue;
+      }
+      if (!((c == '-' || c == '?') && (IsWhite(next) || next == '\n'))) {
+        plain = true;
       }
       ++q;
     }

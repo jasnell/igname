@@ -376,6 +376,38 @@ static void TestLinearTime() {
   });
 }
 
+// Regressions found by fuzzing (cases the YAML test suite does not cover).
+static void TestRegressions() {
+  // A quote inside a plain scalar that starts with ':' does not start a
+  // quoted scalar when looking ahead for an implicit key.
+  EXPECT_EQ(Events("{:',[c',{[]}]: }"),
+            "+STR\n+DOC\n+MAP {}\n=VAL ::'\n=VAL :\n+SEQ []\n=VAL :c'\n"
+            "+MAP {}\n+SEQ []\n-SEQ\n=VAL :\n-MAP\n-SEQ\n=VAL :\n-MAP\n"
+            "-DOC\n-STR\n");
+  EXPECT_EQ(Events("{-':',[c',{[]}]: }"),
+            "+STR\n+DOC\n+MAP {}\n=VAL :-':'\n=VAL :\n+SEQ []\n=VAL :c'\n"
+            "+MAP {}\n+SEQ []\n-SEQ\n=VAL :\n-MAP\n-SEQ\n=VAL :\n-MAP\n"
+            "-DOC\n-STR\n");
+  EXPECT_EQ(Events("[a 'b, c']: x"),
+            "+STR\n+DOC\n+MAP\n+SEQ []\n=VAL :a 'b\n=VAL :c'\n-SEQ\n"
+            "=VAL :x\n-MAP\n-DOC\n-STR\n");
+  EXPECT_EQ(Events("[? 'a]', &x 'b]', !t 'c]']: x"),
+            "+STR\n+DOC\n+MAP\n+SEQ []\n+MAP {}\n=VAL 'a]\n=VAL :\n-MAP\n"
+            "=VAL &x 'b]\n=VAL <!t> 'c]\n-SEQ\n=VAL :x\n-MAP\n-DOC\n"
+            "-STR\n");
+  // Verbatim tags may contain flow indicators.
+  EXPECT_EQ(Events("[{!<tag:[x> a: b}]"),
+            "+STR\n+DOC\n+SEQ []\n+MAP {}\n=VAL <tag:[x> :a\n=VAL :b\n"
+            "-MAP\n-SEQ\n-DOC\n-STR\n");
+  EXPECT_EQ(Events("[!<tag:]x> a, b]: c"),
+            "+STR\n+DOC\n+MAP\n+SEQ []\n=VAL <tag:]x> :a\n=VAL :b\n-SEQ\n"
+            "=VAL :c\n-MAP\n-DOC\n-STR\n");
+  // ...but it does after a JSON-like key.
+  EXPECT_EQ(Events("{\"a\":'b, c'}: x"),
+            "+STR\n+DOC\n+MAP\n+MAP {}\n=VAL \"a\n=VAL 'b, c\n-MAP\n"
+            "=VAL :x\n-MAP\n-DOC\n-STR\n");
+}
+
 int main() {
   TestEncodings();
   TestLineBreaks();
@@ -385,6 +417,7 @@ int main() {
   TestZeroCopyAndMarks();
   TestCoreSchema();
   TestLinearTime();
+  TestRegressions();
   printf("%d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

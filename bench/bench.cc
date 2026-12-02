@@ -1,6 +1,8 @@
 // igname benchmark.
 //
 //   igname_bench [--iterations N] [--corpus NAME] [--handler NAME] [file ...]
+//   igname_bench --write-corpora DIR   (writes the generated corpora as files,
+//                                       for benchmarking other libraries)
 //
 // Without files, runs on generated corpora that resemble common YAML:
 // Kubernetes manifests, CI workflows, JSON-like flow data, and text-heavy
@@ -10,8 +12,12 @@
 //   resolve  parse and resolve every scalar with the core schema
 //   tree     parse, resolve and build a heap-allocated tree, roughly the work
 //            a binding does when it creates objects for each node
+// and two emitter measurements:
+//   format   parse and emit to a string (reformatting), per input byte
+//   emit     emit the tree built by `tree` with Null/Bool/Int/Double/String
+//            calls, the way a binding serializes values, per output byte
 
-#include <igname/igname.hpp>
+#include <igname/emitter.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -168,6 +174,7 @@ struct ResolveHandler : igname::BaseHandler {
 struct Node {
   igname::ScalarKind kind = igname::ScalarKind::kNull;
   bool is_map = false, is_seq = false;
+  bool boolean = false;
   double number = 0;
   int64_t integer = 0;
   std::string text;
@@ -215,6 +222,7 @@ struct TreeHandler : igname::BaseHandler {
     igname::ScalarValue v;
     igname::ResolveScalar(value, style, info.tag, &v);
     node->kind = v.kind;
+    node->boolean = v.boolean;
     node->number = v.number;
     node->integer = v.integer;
     if (v.kind == igname::ScalarKind::kString) node->text.assign(value);
@@ -228,7 +236,65 @@ struct TreeHandler : igname::BaseHandler {
   }
 };
 
+template <typename E>
+void EmitNode(E& e, const Node& node) {
+  if (node.is_map || node.is_seq) {
+    node.is_map ? e.BeginMapping() : e.BeginSequence();
+    for (const auto& item : node.items) EmitNode(e, *item);
+    node.is_map ? e.EndMapping() : e.EndSequence();
+    return;
+  }
+  switch (node.kind) {
+    case igname::ScalarKind::kNull: e.Null(); break;
+    case igname::ScalarKind::kBool: e.Bool(node.boolean); break;
+    case igname::ScalarKind::kInt: e.Int(node.integer); break;
+    case igname::ScalarKind::kFloat: e.Double(node.number); break;
+    default: e.String(node.text); break;
+  }
+}
+
 // --- Driver -----------------------------------------------------------------
+
+double Seconds(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                       start)
+      .count();
+}
+
+double MeasureFormat(const std::string& input, int iterations) {
+  double best = 1e30;
+  std::string out;
+  for (int i = 0; i < iterations; ++i) {
+    out.clear();
+    const auto start = std::chrono::steady_clock::now();
+    igname::Emitter<> e(&out);
+    if (!igname::Parse(input, e) || !e.Finish()) {
+      fprintf(stderr, "format failed: %s\n", e.result().message);
+      exit(1);
+    }
+    best = std::min(best, Seconds(start));
+  }
+  return input.size() / best / (1024.0 * 1024.0);
+}
+
+double MeasureEmit(const std::string& input, int iterations) {
+  TreeHandler tree;
+  igname::Parse(input, tree);
+  double best = 1e30;
+  std::string out;
+  for (int i = 0; i < iterations; ++i) {
+    out.clear();
+    const auto start = std::chrono::steady_clock::now();
+    igname::Emitter<> e(&out);
+    for (const auto& doc : tree.documents) EmitNode(e, *doc);
+    if (!e.Finish()) {
+      fprintf(stderr, "emit failed: %s\n", e.result().message);
+      exit(1);
+    }
+    best = std::min(best, Seconds(start));
+  }
+  return out.size() / best / (1024.0 * 1024.0);
+}
 
 template <typename MakeHandler>
 double Measure(const std::string& input, int iterations, MakeHandler make) {
@@ -267,8 +333,11 @@ void Run(const std::string& name, const std::string& input, int iterations) {
   const double tree =
       want("tree") ? Measure(input, iterations, [] { return TreeHandler(); })
                    : 0;
-  printf("%-14s %8.1f KiB %10.1f %10.1f %10.1f\n", name.c_str(),
-         input.size() / 1024.0, events, resolve, tree);
+  const double format = want("format") ? MeasureFormat(input, iterations) : 0;
+  const double emit = want("emit") ? MeasureEmit(input, iterations) : 0;
+  printf("%-14s %8.1f KiB %10.1f %10.1f %10.1f %10.1f %10.1f\n",
+         name.c_str(), input.size() / 1024.0, events, resolve, tree, format,
+         emit);
 }
 
 }  // namespace
@@ -276,6 +345,7 @@ void Run(const std::string& name, const std::string& input, int iterations) {
 int main(int argc, char** argv) {
   int iterations = 10;
   std::string only_corpus;
+  const char* write_dir = nullptr;
   std::vector<std::pair<std::string, std::string>> inputs;
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--iterations") == 0 && i + 1 < argc) {
@@ -284,6 +354,10 @@ int main(int argc, char** argv) {
     }
     if (strcmp(argv[i], "--corpus") == 0 && i + 1 < argc) {
       only_corpus = argv[++i];
+      continue;
+    }
+    if (strcmp(argv[i], "--write-corpora") == 0 && i + 1 < argc) {
+      write_dir = argv[++i];
       continue;
     }
     if (strcmp(argv[i], "--handler") == 0 && i + 1 < argc) {
@@ -312,8 +386,21 @@ int main(int argc, char** argv) {
     inputs.emplace_back("text", Text(size));
     inputs.emplace_back("small-config", Kubernetes(2048));
   }
-  printf("%-14s %12s %10s %10s %10s   (MiB/s, best of %d)\n", "input", "size",
-         "events", "resolve", "tree", iterations);
+  if (write_dir) {
+    for (const auto& [name, data] : inputs) {
+      const std::string path = std::string(write_dir) + "/" + name + ".yaml";
+      FILE* f = fopen(path.c_str(), "wb");
+      if (!f || fwrite(data.data(), 1, data.size(), f) != data.size()) {
+        perror(path.c_str());
+        return 2;
+      }
+      fclose(f);
+    }
+    return 0;
+  }
+  printf("%-14s %12s %10s %10s %10s %10s %10s   (MiB/s, best of %d)\n",
+         "input", "size", "events", "resolve", "tree", "format", "emit",
+         iterations);
   for (const auto& [name, data] : inputs) {
     if (only_corpus.empty() || only_corpus == name) {
       Run(name, data, iterations);

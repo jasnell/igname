@@ -1,0 +1,695 @@
+// Emitter tests.
+//
+//   emit [<suite-dir>]
+//
+// Unit tests of the emitter API and style choices, and (given the YAML test
+// suite) a round trip of every valid suite case: parse -> emit -> parse must
+// give the same canonical event stream, and emitting the output again must
+// reproduce it byte for byte. The round trip runs with several option sets.
+
+#include <igname/emitter.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "canonical.h"
+
+namespace fs = std::filesystem;
+
+static int failures = 0;
+static int checks = 0;
+
+#define EXPECT(cond)                                                   \
+  do {                                                                 \
+    ++checks;                                                          \
+    if (!(cond)) {                                                     \
+      ++failures;                                                      \
+      fprintf(stderr, "%s:%d: EXPECT(%s) failed\n", __FILE__, __LINE__, \
+              #cond);                                                  \
+    }                                                                  \
+  } while (0)
+
+#define EXPECT_STR(actual, expected)                                       \
+  do {                                                                     \
+    ++checks;                                                              \
+    const std::string a_ = (actual);                                       \
+    const std::string e_ = (expected);                                     \
+    if (a_ != e_) {                                                        \
+      ++failures;                                                          \
+      fprintf(stderr, "%s:%d: %s\n--- expected:\n%s--- actual:\n%s---\n", \
+              __FILE__, __LINE__, #actual, e_.c_str(), a_.c_str());        \
+    }                                                                      \
+  } while (0)
+
+using Emitter = igname::Emitter<igname::StringSink>;
+
+// Reformats `input`. Returns false on a parse or emit error.
+static bool Reformat(std::string_view input, const igname::EmitOptions& opts,
+                     std::string* out, std::string* error) {
+  out->clear();
+  Emitter e(out, opts);
+  igname::Result r = igname::Parse(input, e);
+  if (!r) {
+    *error = e.result() ? r.message : e.result().message;
+    return false;
+  }
+  if (!e.Finish()) {
+    *error = e.result().message;
+    return false;
+  }
+  return true;
+}
+
+static bool CanonicalEvents(std::string_view input, std::string* out) {
+  Canonical c;
+  igname::Result r = igname::Parse(input, c);
+  *out = std::move(c.out);
+  return static_cast<bool>(r);
+}
+
+// --- Unit tests -------------------------------------------------------------
+
+template <typename F>
+static std::string Emit(F f, const igname::EmitOptions& opts = {}) {
+  std::string out;
+  Emitter e(&out, opts);
+  f(e);
+  if (!e.Finish()) return std::string("<error: ") + e.result().message + ">";
+  return out;
+}
+
+static std::string EmitString(std::string_view s,
+                              const igname::EmitOptions& opts = {}) {
+  return Emit([&](Emitter& e) { e.String(s); }, opts);
+}
+
+// The string as a mapping value, in block and in flow context.
+static std::string EmitValue(std::string_view s) {
+  return Emit([&](Emitter& e) {
+    e.BeginMapping();
+    e.String("k");
+    e.String(s);
+    e.EndMapping();
+  });
+}
+
+// Emits a string, parses it back and checks the value and that it resolves
+// as a string under the core schema.
+static void ExpectStringRoundTrip(std::string_view s,
+                                  const igname::EmitOptions& opts = {}) {
+  for (int context = 0; context < 3; ++context) {
+    std::string out = Emit(
+        [&](Emitter& e) {
+          if (context == 0) {
+            e.String(s);
+            return;
+          }
+          e.BeginMapping(context == 2 ? igname::CollectionStyle::kFlow
+                                      : igname::CollectionStyle::kBlock);
+          e.String(s);
+          e.String(s);
+          e.EndMapping();
+        },
+        opts);
+    struct Check : igname::BaseHandler {
+      std::string_view expected;
+      int scalars = 0;
+      bool ok = true;
+      bool OnScalar(std::string_view v, igname::ScalarStyle style,
+                    const igname::NodeInfo& info) {
+        ++scalars;
+        igname::ScalarValue value;
+        if (v != expected ||
+            igname::ResolveScalar(v, style, info.tag, &value) !=
+                igname::ResolveStatus::kOk ||
+            value.kind != igname::ScalarKind::kString) {
+          ok = false;
+        }
+        return true;
+      }
+    } check;
+    check.expected = s;
+    igname::Result r = igname::Parse(out, check);
+    ++checks;
+    if (!r || !check.ok || check.scalars != (context == 0 ? 1 : 2)) {
+      ++failures;
+      fprintf(stderr, "string round trip failed (context %d) for:\n%s\n", context,
+              out.c_str());
+    }
+  }
+}
+
+static void TestScalarStyles() {
+  EXPECT_STR(EmitString("hello world"), "hello world\n");
+  EXPECT_STR(EmitString(""), "''\n");
+  EXPECT_STR(EmitString("true"), "'true'\n");
+  EXPECT_STR(EmitString("null"), "'null'\n");
+  EXPECT_STR(EmitString("~"), "'~'\n");
+  EXPECT_STR(EmitString("12"), "'12'\n");
+  EXPECT_STR(EmitString("0x1F"), "'0x1F'\n");
+  EXPECT_STR(EmitString("1.5e3"), "'1.5e3'\n");
+  EXPECT_STR(EmitString(".inf"), "'.inf'\n");
+  // YAML 1.1 types are quoted by default.
+  EXPECT_STR(EmitString("yes"), "'yes'\n");
+  EXPECT_STR(EmitString("off"), "'off'\n");
+  EXPECT_STR(EmitString("0755"), "'0755'\n");
+  EXPECT_STR(EmitString("1:20"), "'1:20'\n");
+  EXPECT_STR(EmitString("2001-12-14"), "'2001-12-14'\n");
+  EXPECT_STR(EmitString("1_000"), "'1_000'\n");
+  igname::EmitOptions no11;
+  no11.quote_yaml11 = false;
+  EXPECT_STR(EmitString("yes", no11), "yes\n");
+  EXPECT_STR(EmitString("0755", no11), "'0755'\n");  // an int in YAML 1.2
+  EXPECT_STR(EmitString("v1.2.3"), "v1.2.3\n");
+  EXPECT_STR(EmitString("<<"), "'<<'\n");
+  // Indicators.
+  EXPECT_STR(EmitString("- a"), "'- a'\n");
+  EXPECT_STR(EmitString("-a"), "-a\n");
+  EXPECT_STR(EmitString("-"), "'-'\n");
+  EXPECT_STR(EmitString(":a"), ":a\n");
+  EXPECT_STR(EmitString("a: b"), "'a: b'\n");
+  EXPECT_STR(EmitString("a:b"), "a:b\n");
+  EXPECT_STR(EmitString("a:"), "'a:'\n");
+  EXPECT_STR(EmitString("a #b"), "'a #b'\n");
+  EXPECT_STR(EmitString("a#b"), "a#b\n");
+  EXPECT_STR(EmitString("#a"), "'#a'\n");
+  EXPECT_STR(EmitString("&a"), "'&a'\n");
+  EXPECT_STR(EmitString("*a"), "'*a'\n");
+  EXPECT_STR(EmitString("!a"), "'!a'\n");
+  EXPECT_STR(EmitString("%a"), "'%a'\n");
+  EXPECT_STR(EmitString("@a"), "'@a'\n");
+  EXPECT_STR(EmitString("`a"), "'`a'\n");
+  EXPECT_STR(EmitString("[a]"), "'[a]'\n");
+  EXPECT_STR(EmitString("a[b]"), "a[b]\n");
+  EXPECT_STR(EmitString("---"), "'---'\n");
+  EXPECT_STR(EmitString("...x"), "'...x'\n");
+  EXPECT_STR(EmitString(" a"), "' a'\n");
+  EXPECT_STR(EmitString("a "), "'a '\n");
+  EXPECT_STR(EmitString("it's"), "it's\n");
+  EXPECT_STR(EmitString("'a'"), "'''a'''\n");
+  EXPECT_STR(EmitString("\"a\""), "'\"a\"'\n");
+  EXPECT_STR(EmitString("a\tb"), "a\tb\n");
+  // Flow context quotes flow indicators.
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginSequence(igname::CollectionStyle::kFlow);
+               e.String("a,b");
+               e.String("a[b");
+               e.String("a:b");
+               e.String("-[");
+               e.EndSequence();
+             }),
+             "['a,b', 'a[b', a:b, '-[']\n");
+  // Escapes.
+  EXPECT_STR(EmitString(std::string_view("a\0b", 3)), "\"a\\0b\"\n");
+  EXPECT_STR(EmitString("a\x01" "b"), "\"a\\x01b\"\n");
+  EXPECT_STR(EmitString("\x1B[0m"), "\"\\e[0m\"\n");
+  EXPECT_STR(EmitString("a\rb"), "\"a\\rb\"\n");
+  EXPECT_STR(EmitString("a\x7F"), "\"a\\x7F\"\n");
+  EXPECT_STR(EmitString("\xC2\x85"), "\"\\N\"\n");
+  EXPECT_STR(EmitString("\xE2\x80\xA8"), "\"\\L\"\n");
+  EXPECT_STR(EmitString("\xEF\xBB\xBF" "a"), "\"\\uFEFFa\"\n");
+  EXPECT_STR(EmitString("a\\b\"c\n\x01"), "\"a\\\\b\\\"c\\n\\x01\"\n");
+  // Non-ASCII is written as is, or escaped.
+  EXPECT_STR(EmitString("caf\xC3\xA9"), "caf\xC3\xA9\n");
+  igname::EmitOptions ascii;
+  ascii.escape_non_ascii = true;
+  EXPECT_STR(EmitString("caf\xC3\xA9", ascii), "\"caf\\u00E9\"\n");
+  EXPECT_STR(EmitString("\xF0\x9F\x98\x80", ascii), "\"\\U0001F600\"\n");
+  EXPECT_STR(EmitString("cafe", ascii), "cafe\n");
+}
+
+static void TestLiterals() {
+  EXPECT_STR(EmitValue("a\nb\n"), "k: |\n  a\n  b\n");
+  EXPECT_STR(EmitValue("a\nb"), "k: |-\n  a\n  b\n");
+  EXPECT_STR(EmitValue("a\nb\n\n"), "k: |+\n  a\n  b\n\n");
+  EXPECT_STR(EmitValue("a\n\nb\n"), "k: |\n  a\n\n  b\n");
+  EXPECT_STR(EmitValue("\n"), "k: |+\n\n");
+  EXPECT_STR(EmitValue("\n\n"), "k: |+\n\n\n");
+  EXPECT_STR(EmitValue(" a\nb\n"), "k: |2\n   a\n  b\n");
+  EXPECT_STR(EmitValue("\n a\n"), "k: |2\n\n   a\n");
+  EXPECT_STR(EmitValue("a\n\x01"), "k: \"a\\n\\x01\"\n");
+  // Literal at the root, and the root case that needs an indicator.
+  EXPECT_STR(EmitString("a\nb\n"), "|\n  a\n  b\n");
+  EXPECT_STR(EmitString(" a\nb\n"), "\" a\\nb\\n\"\n");
+  // Keys and flow values use double quotes.
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping();
+               e.String("a\nb");
+               e.Int(1);
+               e.EndMapping();
+             }),
+             "\"a\\nb\": 1\n");
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginSequence(igname::CollectionStyle::kFlow);
+               e.String("a\nb");
+               e.EndSequence();
+             }),
+             "[\"a\\nb\"]\n");
+  // Sequence entries and nested values.
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginSequence();
+               e.String("a\nb\n");
+               e.BeginMapping();
+               e.String("k");
+               e.String("c\nd\n");
+               e.EndMapping();
+               e.EndSequence();
+             }),
+             "- |\n  a\n  b\n- k: |\n    c\n    d\n");
+  // A keep literal followed by more content.
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping();
+               e.String("a");
+               e.String("x\n\n");
+               e.String("b");
+               e.Int(1);
+               e.EndMapping();
+             }),
+             "a: |+\n  x\n\nb: 1\n");
+}
+
+static void TestNumbers() {
+  EXPECT_STR(Emit([](Emitter& e) { e.Int(0); }), "0\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Int(INT64_MIN); }),
+             "-9223372036854775808\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Double(1.5); }), "1.5\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Double(1.0); }), "1.0\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Double(-0.0); }), "-0.0\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Double(0.1); }), "0.1\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Double(1e300); }), "1e+300\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Double(INFINITY); }), ".inf\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Double(-INFINITY); }), "-.inf\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Double(NAN); }), ".nan\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Null(); }), "null\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.Bool(true); }), "true\n");
+  EXPECT_STR(Emit([](Emitter& e) { e.RawScalar("123456789012345678901234"); }),
+             "123456789012345678901234\n");
+  // Doubles read back exactly.
+  const double values[] = {0.1, 1.0 / 3, 5e-324, 1.7976931348623157e308,
+                           123456789.125, -2.5e-10, 1e21, 1e15};
+  for (double v : values) {
+    std::string out = Emit([&](Emitter& e) { e.Double(v); });
+    out.pop_back();
+    igname::ScalarValue sv;
+    EXPECT(igname::ResolvePlainScalar(out).kind == igname::ScalarKind::kFloat);
+    sv = igname::ResolvePlainScalar(out);
+    EXPECT(sv.number == v);
+  }
+}
+
+static void TestCollections() {
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping();
+               e.String("name");
+               e.String("app");
+               e.String("ports");
+               e.BeginSequence();
+               e.Int(80);
+               e.Int(443);
+               e.EndSequence();
+               e.String("env");
+               e.BeginMapping();
+               e.String("A");
+               e.String("1");
+               e.EndMapping();
+               e.EndMapping();
+             }),
+             "name: app\nports:\n  - 80\n  - 443\nenv:\n  A: '1'\n");
+  igname::EmitOptions flat;
+  flat.indent_sequences = false;
+  flat.indent = 4;
+  EXPECT_STR(Emit(
+                 [](Emitter& e) {
+                   e.BeginMapping();
+                   e.String("a");
+                   e.BeginSequence();
+                   e.BeginMapping();
+                   e.String("b");
+                   e.Int(1);
+                   e.String("c");
+                   e.Int(2);
+                   e.EndMapping();
+                   e.EndSequence();
+                   e.String("d");
+                   e.BeginMapping();
+                   e.String("e");
+                   e.Int(3);
+                   e.EndMapping();
+                   e.EndMapping();
+                 },
+                 flat),
+             "a:\n- b: 1\n  c: 2\nd:\n    e: 3\n");
+  // Nested sequences are compact.
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginSequence();
+               e.BeginSequence();
+               e.Int(1);
+               e.Int(2);
+               e.EndSequence();
+               e.BeginMapping();
+               e.String("a");
+               e.Int(1);
+               e.String("b");
+               e.Int(2);
+               e.EndMapping();
+               e.EndSequence();
+             }),
+             "- - 1\n  - 2\n- a: 1\n  b: 2\n");
+  // Empty collections.
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping();
+               e.String("a");
+               e.BeginSequence();
+               e.EndSequence();
+               e.String("b");
+               e.BeginMapping();
+               e.EndMapping();
+               e.EndMapping();
+             }),
+             "a: []\nb: {}\n");
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginSequence();
+               e.EndSequence();
+             }),
+             "[]\n");
+  // Flow collections.
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping();
+               e.String("a");
+               e.BeginSequence(igname::CollectionStyle::kFlow);
+               e.Int(1);
+               e.BeginMapping();  // nested in flow: flow
+               e.String("x");
+               e.Null();
+               e.EndMapping();
+               e.EndSequence();
+               e.EndMapping();
+             }),
+             "a: [1, {x: null}]\n");
+  // Collection keys use "?".
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping();
+               e.BeginSequence();
+               e.Int(1);
+               e.Int(2);
+               e.EndSequence();
+               e.String("v");
+               e.EndMapping();
+             }),
+             "? - 1\n  - 2\n: v\n");
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping();
+               e.BeginMapping(igname::CollectionStyle::kFlow);
+               e.String("a");
+               e.Int(1);
+               e.EndMapping();
+               e.BeginSequence();
+               e.Int(1);
+               e.EndSequence();
+               e.EndMapping();
+             }),
+             "? {a: 1}\n: - 1\n");
+  // Long keys use "?".
+  const std::string long_key(1100, 'k');
+  EXPECT_STR(Emit([&](Emitter& e) {
+               e.BeginMapping();
+               e.String(long_key);
+               e.Int(1);
+               e.EndMapping();
+             }),
+             "? " + long_key + "\n: 1\n");
+}
+
+static void TestProperties() {
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping();
+               e.String("a");
+               e.String("x", {"anc", ""});
+               e.String("b");
+               e.Alias("anc");
+               e.Alias("anc");  // alias as a key
+               e.Int(1);
+               e.EndMapping();
+             }),
+             "a: &anc x\nb: *anc\n*anc : 1\n");
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping({}, {"m", "tag:yaml.org,2002:map"});
+               e.String("a");
+               e.BeginSequence({}, {"", "!local"});
+               e.String("x", {"", "tag:yaml.org,2002:str"});
+               e.String("y", {"", "tag:example.com,2000:t"});
+               e.String("z", {"", "!"});
+               e.EndSequence();
+               e.EndMapping();
+             }),
+             "&m !!map\na: !local\n  - !!str x\n  - !<tag:example.com,2000:t> "
+             "y\n  - ! z\n");
+  // Tags with characters that need percent-encoding.
+  EXPECT_STR(Emit([](Emitter& e) { e.String("x", {"", "!a,b"}); }),
+             "!a%2Cb x\n");
+  // A tagged plain scalar from the parser stays plain.
+  std::string out, err;
+  EXPECT(Reformat("!!int 12\n", {}, &out, &err));
+  EXPECT_STR(out, "!!int 12\n");
+}
+
+static void TestDocuments() {
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.Int(1);
+               e.Int(2);
+             }),
+             "1\n--- 2\n");
+  EXPECT_STR(Emit([](Emitter& e) {
+               e.BeginMapping();
+               e.String("a");
+               e.Int(1);
+               e.EndMapping();
+               e.BeginMapping();
+               e.String("b");
+               e.Int(2);
+               e.EndMapping();
+             }),
+             "a: 1\n---\nb: 2\n");
+  igname::EmitOptions explicit_docs;
+  explicit_docs.explicit_document_start = true;
+  explicit_docs.explicit_document_end = true;
+  EXPECT_STR(Emit(
+                 [](Emitter& e) {
+                   e.BeginSequence();
+                   e.Int(1);
+                   e.EndSequence();
+                   e.String("x");
+                 },
+                 explicit_docs),
+             "---\n- 1\n...\n--- x\n...\n");
+  // An empty stream.
+  EXPECT_STR(Emit([](Emitter&) {}), "");
+  // ascii_only().
+  std::string s;
+  {
+    Emitter e(&s);
+    e.String("abc");
+    EXPECT(e.ascii_only());
+    e.String("\xC3\xA9");
+    EXPECT(!e.ascii_only());
+  }
+}
+
+static void TestErrors() {
+  auto error = [](auto f) {
+    std::string out;
+    Emitter e(&out);
+    f(e);
+    e.Finish();
+    return e.result().error;
+  };
+  using igname::EmitError;
+  EXPECT(error([](Emitter& e) { e.EndMapping(); }) ==
+         EmitError::kInvalidState);
+  EXPECT(error([](Emitter& e) { e.BeginMapping(); }) ==
+         EmitError::kInvalidState);
+  EXPECT(error([](Emitter& e) {
+           e.BeginMapping();
+           e.String("a");
+           e.EndMapping();
+         }) == EmitError::kInvalidState);
+  EXPECT(error([](Emitter& e) {
+           e.BeginSequence();
+           e.EndMapping();
+         }) == EmitError::kInvalidState);
+  EXPECT(error([](Emitter& e) { e.String("\xC3"); }) ==
+         EmitError::kInvalidUtf8);
+  EXPECT(error([](Emitter& e) { e.String("a", {"a b", ""}); }) ==
+         EmitError::kInvalidArgument);
+  EXPECT(error([](Emitter& e) { e.Alias(""); }) ==
+         EmitError::kInvalidArgument);
+  EXPECT(error([](Emitter& e) { e.RawScalar("a: b"); }) ==
+         EmitError::kInvalidArgument);
+  EXPECT(error([](Emitter& e) {
+           e.BeginDocument();
+           e.Int(1);
+           e.Int(2);
+         }) == EmitError::kInvalidState);
+  EXPECT(error([](Emitter& e) { e.EndDocument(); }) ==
+         EmitError::kInvalidState);
+  EXPECT(error([](Emitter& e) {
+           for (int i = 0; i < 600; ++i) e.BeginSequence();
+         }) == EmitError::kDepthExceeded);
+  // After an error, calls fail and nothing more is written.
+  std::string out;
+  Emitter e(&out);
+  e.BeginSequence();
+  e.Int(1);
+  EXPECT(!e.EndMapping());
+  EXPECT(!e.Int(2));
+  EXPECT(!e.EndSequence());
+  EXPECT(!e.Finish());
+  EXPECT(out.find('2') == std::string::npos);
+  // A failing sink.
+  struct FailSink {
+    bool Write(const char*, size_t) { return false; }
+  };
+  igname::Emitter<FailSink> f{FailSink{}};
+  f.Int(1);
+  EXPECT(!f.Finish());
+  EXPECT(f.result().error == EmitError::kSinkFailed);
+}
+
+static void TestStringRoundTrips() {
+  const char* strings[] = {
+      "", "a", "true", "False", "NULL", "~", "-", "--", "---", "- -", "?",
+      "? a", ":", "::", "a:", ":a", "a: b", "a :b", "#", "a #", "a#", "[", "]",
+      "{", "}", ",", "a,b", "a, b", "&", "*", "!", "|", ">", "'", "\"", "%",
+      "@", "`", " ", "  a", "a  ", "\t", "a\tb", "\ta", "a\n", "\na", "a\n\nb",
+      "\n\n", " \n", "a\n ", "a \nb", "\n a", "  \n  b", "1", "-1", "+1", ".5",
+      "1e3", "0o17", "0x", "0xG", ".inf", "-.Inf", ".NaN", "1.", "1_000",
+      "12:30", "2001-12-14t21:59:43.10-05:00", "yes", "No", "on", "OFF", "y",
+      "<<", "=", "...", "... a", "--- a", "a\x01", "\x7F", "\xC2\x85",
+      "\xC2\xA0", "\xE2\x80\xA8", "\xEF\xBB\xBF", "\xEF\xBF\xBF",
+      "\xF0\x9F\x98\x80", "a'b", "'a", "a\\b", "\\", "\"a\nb\"", "-\n-",
+      "a\r\nb", "a\rb", "#\n#", "a\n#b", "a\n- b", "a\n---\nb", "a\n...\nb",
+      "\xC3\xA9t\xC3\xA9", "!a", "&a", "*a",
+  };
+  igname::EmitOptions ascii;
+  ascii.escape_non_ascii = true;
+  for (const char* s : strings) {
+    ExpectStringRoundTrip(s);
+    ExpectStringRoundTrip(s, ascii);
+  }
+  ExpectStringRoundTrip(std::string_view("\0", 1));
+}
+
+// --- Suite round trip -------------------------------------------------------
+
+static bool ReadFile(const fs::path& path, std::string* out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  *out = ss.str();
+  return true;
+}
+
+static bool IsTestId(const std::string& name) {
+  if (name.size() != 4) return false;
+  for (char c : name) {
+    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))) return false;
+  }
+  return true;
+}
+
+static void SuiteRoundTrip(const fs::path& root, bool verbose) {
+  std::vector<std::pair<std::string, fs::path>> tests;
+  for (const auto& entry : fs::directory_iterator(root)) {
+    const std::string name = entry.path().filename().string();
+    if (!entry.is_directory() || !IsTestId(name)) continue;
+    if (fs::exists(entry.path() / "in.yaml")) {
+      tests.emplace_back(name, entry.path());
+    } else {
+      for (const auto& sub : fs::directory_iterator(entry.path())) {
+        if (sub.is_directory() && fs::exists(sub.path() / "in.yaml")) {
+          tests.emplace_back(name + "/" + sub.path().filename().string(),
+                             sub.path());
+        }
+      }
+    }
+  }
+  std::sort(tests.begin(), tests.end());
+
+  igname::EmitOptions option_sets[4];
+  option_sets[1].indent = 4;
+  option_sets[1].indent_sequences = false;
+  option_sets[2].escape_non_ascii = true;
+  option_sets[2].explicit_document_start = true;
+  option_sets[3].indent = 1;
+  option_sets[3].explicit_document_end = true;
+  option_sets[3].quote_yaml11 = false;
+
+  int cases = 0, failed = 0;
+  for (const auto& [id, dir] : tests) {
+    if (fs::exists(dir / "error")) continue;
+    std::string input;
+    if (!ReadFile(dir / "in.yaml", &input)) continue;
+    std::string expected;
+    if (!CanonicalEvents(input, &expected)) continue;  // suite.cc reports it
+    ++cases;
+    for (size_t o = 0; o < std::size(option_sets); ++o) {
+      std::string out1, out2, events, err;
+      const char* problem = nullptr;
+      if (!Reformat(input, option_sets[o], &out1, &err)) {
+        problem = "emit failed";
+      } else if (!CanonicalEvents(out1, &events)) {
+        problem = "output does not parse";
+      } else if (events != expected) {
+        problem = "events differ";
+      } else if (!Reformat(out1, option_sets[o], &out2, &err)) {
+        problem = "re-emit failed";
+      } else if (out2 != out1) {
+        problem = "not idempotent";
+      }
+      ++checks;
+      if (problem) {
+        ++failures;
+        ++failed;
+        fprintf(stderr, "%s (options %zu): %s %s\n", id.c_str(), o, problem,
+                err.c_str());
+        if (verbose) {
+          fprintf(stderr,
+                  "--- input:\n%s--- output:\n%s--- expected:\n%s--- "
+                  "actual:\n%s",
+                  input.c_str(), out1.c_str(), expected.c_str(),
+                  events.c_str());
+        }
+      }
+    }
+  }
+  printf("suite round trip: %d cases x %zu option sets, %d failures\n", cases,
+         std::size(option_sets), failed);
+}
+
+int main(int argc, char** argv) {
+  TestScalarStyles();
+  TestLiterals();
+  TestNumbers();
+  TestCollections();
+  TestProperties();
+  TestDocuments();
+  TestErrors();
+  TestStringRoundTrips();
+  bool verbose = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "-v") verbose = true;
+  }
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) != "-v") SuiteRoundTrip(argv[i], verbose);
+  }
+  printf("%d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

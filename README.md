@@ -4,8 +4,8 @@
 **EE-nyah-meh** (IPA /ˈiɲ.ɲa.me/): the stress falls on the first syllable,
 and "gn" sounds like the "ny" in "canyon" (or the Spanish "ñ").
 
-A small, fast, exception-free YAML 1.2 parser in a single C++20 header,
-written to be vendored into Node.js (and anything else with the same
+A small, fast, exception-free YAML 1.2 parser and emitter for C++20, in two
+headers, written to be vendored into Node.js (and anything else with the same
 constraints).
 
 * **Event based.** igname reports the document as a stream of events to a
@@ -16,9 +16,12 @@ constraints).
   [YAML test suite](https://github.com/yaml/yaml-test-suite) (event streams
   and error cases), and all 279 JSON cases using the bundled core schema
   resolver.
-* **Fast.** Roughly 400-1400 MiB/s on typical inputs (see
+* **Fast.** Parses at roughly 350-1400 MiB/s on typical inputs (see
   [Benchmarks](#benchmarks)), using portable word-at-a-time scanning and
   zero-copy scalars.
+* **Emitter included.** A streaming emitter writes YAML from calls such as
+  `BeginMapping()` and `String()`, choosing quoting and styles so that the
+  output reads back as the same values (see [Emitting](#emitting)).
 * **Embeddable.** No exceptions, no RTTI, no allocations per event, no global
   state, no platform-specific code. Optional use of
   [simdutf](https://github.com/simdutf/simdutf) and
@@ -106,9 +109,82 @@ switch (igname::ResolveScalar(value, style, info.tag, &v)) {
 }
 ```
 
+## Emitting
+
+`include/igname/emitter.hpp` provides `igname::Emitter`, which writes YAML
+from a sequence of calls. Like the parser, it builds no tree and does not
+throw: misuse (a value without a key, unbalanced `End` calls, invalid UTF-8)
+sets an error, after which every call returns `false` and nothing more is
+written.
+
+```cpp
+#include <igname/emitter.hpp>
+
+std::string out;
+igname::Emitter<> e(&out);
+e.BeginMapping();
+e.String("name");  e.String("app");
+e.String("ports"); e.BeginSequence(); e.Int(80); e.Int(443); e.EndSequence();
+e.String("debug"); e.Bool(false);
+e.EndMapping();
+if (!e.Finish()) {
+  // e.result().error, e.result().message
+}
+```
+
+```yaml
+name: app
+ports:
+  - 80
+  - 443
+debug: false
+```
+
+| Method | Writes |
+| --- | --- |
+| `BeginMapping(style, props)` / `EndMapping()` | a mapping; children alternate key, value |
+| `BeginSequence(style, props)` / `EndSequence()` | a sequence |
+| `String(value, props)` | a string |
+| `Null()`, `Bool()`, `Int()`, `Double()` | core schema values |
+| `RawScalar(text, props)` | text written as a plain scalar (for example a big integer) |
+| `Alias(name)` | an alias |
+| `BeginDocument()` / `EndDocument()` | optional; each top-level node otherwise starts a new document |
+| `Finish()` | ends the stream and flushes the output |
+
+`props` (`igname::Properties`) carries an optional anchor and a full tag
+(`tag:yaml.org,2002:str`, `!local`, ...), written in shorthand where
+possible.
+
+The output is UTF-8. Strings are written as plain scalars when that is
+unambiguous; otherwise single-quoted, as a literal block scalar (`|`) when
+they span lines, or double-quoted when they need escapes. A string that a
+YAML parser would read as another type (`true`, `null`, `12`, `0x1F`) is
+always quoted, so `String()` values read back as strings. By default the
+emitter also quotes strings that YAML 1.1 parsers (still common) would read
+as other types, such as `yes`, `off`, `0755` and `2001-12-14`. Doubles are
+written in the shortest form that reads back as the same value.
+Collections use block style unless flow style is requested; empty
+collections are written as `[]` and `{}`. Long lines are not folded.
+
+`EmitOptions` sets the indentation (default 2), whether block sequences under
+a key are indented (default yes), whether to escape all non-ASCII characters
+for ASCII-only output, whether to quote the YAML 1.1 types, and explicit
+`---` / `...` markers.
+
+The emitter writes into a `std::string` directly, or to any type with a
+`bool Write(const char* data, size_t size)` method (`Emitter<MySink>`), in
+64 KiB chunks. `ascii_only()` reports whether the output so far is pure
+ASCII, which lets a binding create a one-byte string without scanning it.
+
+The emitter is also a parser handler, so `igname::Parse(input, emitter)`
+reformats a YAML stream. Plain scalars stay plain, and so keep their type.
+Comments and the original layout are not preserved. `igname_format` is a
+command-line tool that does this.
+
 ## Building
 
-The library is the single header `include/igname/igname.hpp`. Optional
+The library is the two headers `include/igname/igname.hpp` and (for
+emitting) `include/igname/emitter.hpp`. Optional
 dependencies, enabled by defining a macro before including it:
 
 | Macro | Effect |
@@ -125,32 +201,47 @@ Tests, tools and benchmarks build with CMake:
 ```sh
 test/fetch-suite.sh        # downloads the YAML test suite data
 cmake -B build -G Ninja && ninja -C build
-ctest --test-dir build     # suite, unit and JSON tests
+ctest --test-dir build     # suite, unit, emitter and JSON tests
 ```
 
 CMake options: `-DIGNAME_SIMDUTF_DIR=...`, `-DIGNAME_FAST_FLOAT_DIR=...`,
-`-DIGNAME_SANITIZE=ON` (ASan and UBSan). The libFuzzer harness is
-`test/fuzz.cc` (target `igname_fuzz`, clang only). `igname_events` prints the
-event stream of a file in the test suite's notation and `igname_json` converts
-YAML to JSON using the core schema.
+`-DIGNAME_SANITIZE=ON` (ASan and UBSan). The libFuzzer harnesses (clang
+only) are `test/fuzz.cc` (target `igname_fuzz`), which fuzzes the parser and
+the parse, emit, parse round trip, and `test/fuzz_emit.cc`
+(`igname_fuzz_emit`), which fuzzes sequences of emitter calls.
+`igname_events` prints the event stream of a file in the test suite's
+notation, `igname_json` converts YAML to JSON using the core schema, and
+`igname_format` reformats YAML.
+
+The emitter tests (`test/emit.cc`) also round-trip every valid case of the
+YAML test suite with several option sets. Each output must parse to the same
+events (styles aside) and must reformat to itself.
 
 ## Benchmarks
 
-`igname_bench` measures generated 8 MiB corpora with three handlers: parsing
-only (`events`), parsing and resolving every scalar with the core schema
-(`resolve`), and additionally building a heap-allocated tree (`tree`, a
-stand-in for the work a binding does). Clang 22, `-O2`, x86-64, no optional
-dependencies, MiB/s (run to run variation is about 5-10%):
+`igname_bench` measures generated 8 MiB corpora. Three parser handlers:
+parsing only (`events`), parsing and resolving every scalar with the core
+schema (`resolve`), and additionally building a heap-allocated tree (`tree`,
+a stand-in for the work a binding does). Two emitter measurements:
+reformatting, that is parsing with the emitter as the handler (`format`,
+MiB/s of input), and emitting the tree built by `tree` through `Null()`,
+`Bool()`, `Int()`, `Double()` and `String()` calls, the way a binding
+serializes values (`emit`, MiB/s of output). Clang 22, `-O2`, x86-64, no
+optional dependencies, MiB/s, best of 10 (run to run variation is about
+5-10%):
 
-| Input | events | resolve | tree |
-| --- | ---: | ---: | ---: |
-| Kubernetes manifests | 566 | 476 | 192 |
-| CI workflows | 550 | 478 | 210 |
-| JSON-like flow data | 382 | 280 | 111 |
-| Text (quoted, folded and literal scalars) | 1418 | 1414 | 778 |
+| Input | events | resolve | tree | format | emit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kubernetes manifests | 562 | 466 | 206 | 227 | 359 |
+| CI workflows | 568 | 492 | 218 | 231 | 420 |
+| JSON-like flow data | 342 | 249 | 109 | 144 | 204 |
+| Text (quoted, folded and literal scalars) | 1445 | 1289 | 842 | 573 | 1088 |
 
 Building values costs more than parsing: in an embedding such as a
-JavaScript binding, object creation is likely to dominate.
+JavaScript binding, object creation is likely to dominate. Emitting costs
+more than parsing too, mainly because every string is checked to choose
+its style and quoting. `igname_bench --write-corpora DIR` writes the
+corpora as files, for measuring other libraries.
 
 ### Optional dependencies
 
@@ -166,45 +257,96 @@ JavaScript binding, object creation is likely to dominate.
   was 9% slower with `strtod` (249 vs. 274 MiB/s), and `strtod` depends on
   the process locale. Enabling it gives the same behavior on every platform.
 
-### Compared with libyaml
+### Compared with other libraries
 
-For context, [libyaml](https://github.com/yaml/libyaml) 0.2.5 (the most
-recent release) was measured on the same machine and corpora. Both were built
-with Clang 22 at `-O2`, and both parsed the same files and reported the same
-number of events. The libyaml harness pulls each event with
-`yaml_parser_parse()` and frees it, the least work its API allows. The igname
-numbers are for the `events` handler. MiB/s, best of 10 runs:
+For context, two other C and C++ libraries were measured on the same machine
+and corpora: [libyaml](https://github.com/yaml/libyaml) 0.2.5, the most
+widely used C implementation, and
+[rapidyaml](https://github.com/biojppm/rapidyaml) 0.16.0, a C++ library
+designed for speed. All were built with Clang 22 at `-O2`. For every corpus,
+the output of each library's emitter was checked to parse to the same
+events as the input (scalar styles aside). MiB/s, best of 10 runs.
 
-| Input | libyaml | igname |
-| --- | ---: | ---: |
-| Kubernetes manifests | 82 | 550 |
-| CI workflows | 83 | 539 |
-| JSON-like flow data | 63 | 382 |
-| Text (quoted, folded and literal scalars) | 150 | 1408 |
-| Non-ASCII text (5 MiB) | 96 | 343 (983 with simdutf) |
+**Parsing.** libyaml pulls each event with `yaml_parser_parse()` and frees
+it, the least work its API allows. rapidyaml parses in place into its tree,
+either a new tree for each parse or a tree (and parser) reused across
+parses, which keeps their memory. The igname columns are the `events`
+handler (no tree) and the `tree` handler (resolves every scalar and builds
+a tree of heap-allocated nodes, more work than rapidyaml's flat tree):
+
+| Input | libyaml | rapidyaml, new tree | rapidyaml, reused tree | igname, events | igname, tree |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kubernetes manifests | 85 | 114 | 311 | 562 | 206 |
+| CI workflows | 85 | 118 | 329 | 568 | 218 |
+| JSON-like flow data | 63 | 61 | 252 | 342 | 109 |
+| Text (quoted, folded and literal scalars) | 169 | 269 | 437 | 1445 | 842 |
+| Non-ASCII text (5 MiB) | 96 | | | 343 (983 with simdutf) | |
+
+**Emitting** (MiB/s of output). libyaml emits events that were parsed
+beforehand (outside the timed region). rapidyaml emits its tree with
+`emitrs_yaml()`. igname is the `emit` column above. All three write to a
+`std::string` whose memory is reused across runs:
+
+| Input | libyaml | rapidyaml | igname |
+| --- | ---: | ---: | ---: |
+| Kubernetes manifests | 125 | 821 | 359 |
+| CI workflows | 133 | 855 | 420 |
+| JSON-like flow data | 101 | 458 | 204 |
+| Text (quoted, folded and literal scalars) | 121 | 1426 | 1088 |
+
+**Reformatting** (parse and emit, MiB/s of input). libyaml passes each
+parsed event to `yaml_emitter_emit()`; rapidyaml parses into a reused tree
+and emits it; igname parses with the emitter as the handler (`format`):
+
+| Input | libyaml | rapidyaml | igname |
+| --- | ---: | ---: | ---: |
+| Kubernetes manifests | 51 | 208 | 227 |
+| CI workflows | 52 | 239 | 231 |
+| JSON-like flow data | 38 | 168 | 144 |
+| Text (quoted, folded and literal scalars) | 66 | 321 | 573 |
+
+The output sizes are similar: within about 10% of each other and of the
+input, except for the JSON-like corpus (8.4 MB of input). igname writes it
+in 7.0 MB, without the quotes that keys and words do not need, and with the
+whole top-level flow sequence on one line, since it does not break flow
+collections across lines. rapidyaml keeps the quotes and the line breaks
+(8.0 MB), and libyaml writes 8.7 MB.
 
 How to read these numbers:
 
-* **The two libraries do different amounts of work per event.** libyaml
-  hands out self-contained events: it allocates and copies every scalar,
-  anchor and tag, so events can be kept after the call returns. igname passes
-  slices of the input that are valid only during the callback, and leaves any
-  copying to the handler. Much of the difference comes from this design
-  choice, and a handler that copies every value gives some of it back.
-* **They target different specifications.** libyaml implements YAML 1.1
-  (recent releases accept `%YAML 1.2` documents) and igname implements YAML
-  1.2. The two differ in a few edge cases.
-* **They have different scope.** libyaml also provides an emitter and a token
-  API. igname only parses.
-* **libyaml is mature.** It has been in wide use for many years, including
-  as the parser behind PyYAML and Ruby's Psych, and is fuzzed continuously.
-  igname is new.
+* **The libraries do different amounts of work.** libyaml hands out
+  self-contained events: it allocates and copies every scalar, anchor and
+  tag, so events can be kept after the call returns. igname passes slices of
+  the input that are valid only during the callback. rapidyaml builds a tree
+  whose strings point into the (modified) input buffer. Much of the
+  difference in parsing comes from these design choices.
+* **rapidyaml's emitter writes what the tree already knows.** It keeps the
+  style each node was parsed with (quotes, block or flow), so emitting is
+  mostly copying. igname's emitter is given values, not styles: it checks
+  every string to decide whether it can be plain and how to quote it, so that
+  the output reads back as the same values. That check is most of the
+  difference in the emitting table, and it is work a binding that serializes
+  JavaScript values needs anyway. libyaml also analyzes every scalar, and
+  tracks the column to fold long lines (turning folding off made a
+  difference of 8% at most).
+* **Memory reuse matters for rapidyaml.** A new tree starts small and grows
+  by reallocation; reusing a tree made parsing 1.6 to 4 times faster here.
+  Its reformatting row uses a reused tree.
+* **They target different specifications and have different scope.** libyaml
+  implements YAML 1.1 (recent releases accept `%YAML 1.2` documents); igname
+  and rapidyaml implement YAML 1.2. libyaml also provides a token API, and
+  rapidyaml a full tree API with C++ type conversions, JSON output and alias
+  resolution. Both preserve the input's styles when reformatting more closely
+  than igname, which chooses styles itself.
+* **libyaml and rapidyaml are mature.** Both have been in wide use for years:
+  libyaml as the parser behind PyYAML and Ruby's Psych, rapidyaml in
+  performance-sensitive C++ projects. igname is new.
 * **The corpora are synthetic** and come from igname's own benchmark. Real
   documents vary, and so will the ratios. The numbers come from a single
   x86-64 machine.
-* **Parsing is rarely the bottleneck.** As the `tree` column above shows,
-  building values typically costs more than parsing, so the end-to-end
-  difference in an application is much smaller than these ratios suggest.
+* **Parsing is rarely the bottleneck.** As the `tree` column shows, building
+  values typically costs more than parsing, so the end-to-end difference in
+  an application is much smaller than these ratios suggest.
 
 ## Behavior notes
 

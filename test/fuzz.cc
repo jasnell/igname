@@ -1,15 +1,21 @@
 // libFuzzer harness. Besides memory safety and undefined behavior (checked by
-// the sanitizers), it verifies invariants of the event stream.
+// the sanitizers), it verifies invariants of the event stream, and that every
+// input that parses round-trips through the emitter: the output parses to
+// the same canonical events and reformats to itself.
 //
 //   clang++ -std=c++20 -g -O1 -fsanitize=fuzzer,address,undefined \
 //     -fno-exceptions -fno-rtti -Iinclude test/fuzz.cc -o fuzz
 //   ./fuzz corpus/ test/yaml-test-suite/*/in.yaml
 
-#include <igname/igname.hpp>
+#include <igname/emitter.hpp>
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
+#include <string>
 #include <vector>
+
+#include "canonical.h"
 
 namespace {
 
@@ -92,6 +98,33 @@ struct CheckingHandler : igname::BaseHandler {
   }
 };
 
+void CheckRoundTrip(std::string_view input, uint8_t flags) {
+  igname::EmitOptions options;
+  options.indent = 1 + flags % 4;
+  options.indent_sequences = flags & 0x10;
+  options.escape_non_ascii = flags & 0x20;
+  options.quote_yaml11 = flags & 0x40;
+  options.explicit_document_end = flags & 0x80;
+  std::string out;
+  igname::Emitter<> e(&out, options);
+  CHECK(igname::Parse(input, e) && e.Finish());
+  Canonical expected, actual;
+  CHECK(igname::Parse(input, expected));
+  if (!igname::Parse(out, actual) || actual.out != expected.out) {
+    fprintf(stderr, "--- output:\n%s--- expected:\n%s--- actual:\n%s",
+            out.c_str(), expected.out.c_str(), actual.out.c_str());
+    abort();
+  }
+  std::string again;
+  igname::Emitter<> e2(&again, options);
+  CHECK(igname::Parse(out, e2) && e2.Finish());
+  if (again != out) {
+    fprintf(stderr, "--- output:\n%s--- reformatted:\n%s", out.c_str(),
+            again.c_str());
+    abort();
+  }
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
@@ -102,6 +135,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   igname::Result result = igname::Parse(input, handler, options);
   if (result) {
     CHECK(handler.stack.empty());
+    CheckRoundTrip(input, size ? data[size - 1] : 0);
   } else {
     CHECK(result.line >= 1 && result.column >= 1);
     CHECK(result.message != nullptr && result.message[0] != '\0');
