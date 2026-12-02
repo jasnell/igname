@@ -85,6 +85,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
   std::string out;
   Emitter e(&out, options);
+  std::string unused;
+  const Emitter other(&unused);  // default options, for PrepareKey()
   // The expected canonical events, and the open collections (true: mapping).
   std::string expected;
   std::vector<bool> stack;
@@ -158,7 +160,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
           s += kPieces[in.Byte() % std::size(kPieces)];
         }
         node_start();
-        ok = e.String(s, props);
+        if ((op & 0x30) && props.anchor.empty() && props.tag.empty()) {
+          // A prepared key writes what String() writes, anywhere; one
+          // prepared with other options falls back to String().
+          ok = e.Key((op & 0x30) == 0x30 ? other.PrepareKey(s)
+                                         : e.PrepareKey(s));
+        } else {
+          ok = e.String(s, props);
+        }
         if (ok) {
           expected += "=VAL" + props_text(props) + " '";
           AppendValue(&expected, s);

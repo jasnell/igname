@@ -145,6 +145,7 @@ debug: false
 | `BeginMapping(style, props)` / `EndMapping()` | a mapping; children alternate key, value |
 | `BeginSequence(style, props)` / `EndSequence()` | a sequence |
 | `String(value, props)` | a string |
+| `Key(prepared)` | a string prepared with `PrepareKey()` (see below) |
 | `Null()`, `Bool()`, `Int()`, `Double()` | core schema values |
 | `RawScalar(text, props)` | text written as a plain scalar (for example a big integer) |
 | `Alias(name)` | an alias |
@@ -177,6 +178,28 @@ buffers the output and writes it in chunks of up to 64 KiB; a piece of text
 longer than 32 KiB (a long scalar or literal line) is passed through in a
 call of its own. `ascii_only()` reports whether the output so far is pure
 ASCII, which lets a binding create a one-byte string without scanning it.
+
+A `std::string` that grows while it is written to is the most expensive
+part of emitting: in the benchmarks, emitting into a new, empty string each
+time was 15-41% slower than emitting into one that was reserved beforehand
+(`out.reserve(...)`) or reused, and the
+growth also raises the peak memory (see [Memory use](#memory-use)). When
+the output size can be estimated (when reformatting, about the input size),
+reserve it; otherwise reuse the string.
+
+Mapping keys usually repeat: a binding that serializes many objects of the
+same shape writes the same property names again and again. Two things make
+repeated keys cheaper, and neither changes the output:
+
+* `PrepareKey(text)` checks and formats a key once; `Key(prepared)` then
+  writes exactly what `String(text)` would, without examining the string
+  again (in a value position it is simply `String(text)`). A binding can
+  keep prepared keys per object shape. In the benchmarks, this made emitting
+  10-18% faster than `String()` keys (the `keys` column below).
+* Short keys (up to 32 bytes, ASCII, without properties) that were written
+  plain are also remembered automatically, in a table of 256 entries matched
+  by content. If most keys do not repeat, the emitter stops looking for a
+  while, so documents with unique keys are not slowed down.
 
 The emitter is also a parser handler, so `igname::Parse(input, emitter)`
 reformats a YAML stream. Plain scalars stay plain, and so keep their type.
@@ -228,16 +251,18 @@ a stand-in for the work a binding does). Two emitter measurements:
 reformatting, that is parsing with the emitter as the handler (`format`,
 MiB/s of input), and emitting the tree built by `tree` through `Null()`,
 `Bool()`, `Int()`, `Double()` and `String()` calls, the way a binding
-serializes values (`emit`, MiB/s of output). Clang 22, `-O2`, x86-64, no
+serializes values (`emit`, MiB/s of output), and the same with mapping keys
+written with `Key()` from keys prepared beforehand (`keys`, see
+[Emitting](#emitting)). Clang 22, `-O2`, x86-64, no
 optional dependencies, MiB/s, best of 10 (run to run variation is about
 5-10%):
 
-| Input | events | resolve | tree | format | emit |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Kubernetes manifests | 572 | 474 | 197 | 254 | 391 |
-| CI workflows | 586 | 489 | 214 | 255 | 467 |
-| JSON-like flow data | 336 | 244 | 88 | 158 | 226 |
-| Text (quoted, folded and literal scalars) | 1409 | 1420 | 562 | 650 | 1175 |
+| Input | events | resolve | tree | format | emit | keys |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kubernetes manifests | 542 | 460 | 200 | 293 | 519 | 571 |
+| CI workflows | 567 | 479 | 202 | 277 | 541 | 640 |
+| JSON-like flow data | 325 | 250 | 89 | 199 | 263 | 290 |
+| Text (quoted, folded and literal scalars) | 1430 | 1342 | 566 | 628 | 1220 | 1376 |
 
 Building values costs more than parsing: in an embedding such as a
 JavaScript binding, object creation is likely to dominate. Emitting costs
@@ -251,7 +276,10 @@ corpora as files, for measuring other libraries.
   which examines eight bytes at a time, never needs to validate UTF-8, so
   simdutf makes no difference. On a 5 MB document of mostly CJK, Cyrillic and
   Greek text, parsing went from 336 to 1058 MiB/s with simdutf, because the
-  built-in validator handles multi-byte characters one at a time.
+  built-in validator handles multi-byte characters one at a time. The same
+  holds for emitting, which validates every non-ASCII string: on 8 MiB of
+  locale files (ASCII keys, values in Japanese, Russian, German and French),
+  emitting went from 472 to 859 MiB/s with simdutf.
 * **fast_float** makes no measurable difference where the standard library
   implements `std::from_chars` for floating point (libstdc++ 12 and later use
   a comparable algorithm). It matters where igname falls back to `strtod`, such
@@ -278,23 +306,23 @@ a tree of heap-allocated nodes, more work than rapidyaml's flat tree):
 
 | Input | libyaml | rapidyaml, new tree | rapidyaml, reused tree | igname, events | igname, tree |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Kubernetes manifests | 85 | 113 | 326 | 572 | 197 |
-| CI workflows | 87 | 116 | 342 | 586 | 214 |
-| JSON-like flow data | 63 | 59 | 287 | 336 | 88 |
-| Text (quoted, folded and literal scalars) | 159 | 268 | 406 | 1409 | 562 |
+| Kubernetes manifests | 87 | 112 | 324 | 542 | 200 |
+| CI workflows | 87 | 116 | 354 | 567 | 202 |
+| JSON-like flow data | 62 | 61 | 287 | 325 | 89 |
+| Text (quoted, folded and literal scalars) | 158 | 268 | 425 | 1430 | 566 |
 | Non-ASCII text (5 MiB) | 96 | | | 343 (983 with simdutf) | |
 
 **Emitting** (MiB/s of output). libyaml emits events that were parsed
 beforehand (outside the timed region). rapidyaml emits its tree with
-`emitrs_yaml()`. igname is the `emit` column above. All three write to a
-`std::string` whose memory is reused across runs:
+`emitrs_yaml()`. igname is the `emit` and `keys` columns above. All three
+write to a `std::string` whose memory is reused across runs:
 
-| Input | libyaml | rapidyaml | igname |
-| --- | ---: | ---: | ---: |
-| Kubernetes manifests | 134 | 736 | 391 |
-| CI workflows | 134 | 757 | 467 |
-| JSON-like flow data | 104 | 444 | 226 |
-| Text (quoted, folded and literal scalars) | 121 | 1480 | 1175 |
+| Input | libyaml | rapidyaml | igname | igname, prepared keys |
+| --- | ---: | ---: | ---: | ---: |
+| Kubernetes manifests | 129 | 744 | 519 | 571 |
+| CI workflows | 135 | 775 | 541 | 640 |
+| JSON-like flow data | 101 | 469 | 263 | 290 |
+| Text (quoted, folded and literal scalars) | 123 | 1389 | 1220 | 1376 |
 
 **Reformatting** (parse and emit, MiB/s of input). libyaml passes each
 parsed event to `yaml_emitter_emit()`; rapidyaml parses into a reused tree
@@ -302,10 +330,10 @@ and emits it; igname parses with the emitter as the handler (`format`):
 
 | Input | libyaml | rapidyaml | igname |
 | --- | ---: | ---: | ---: |
-| Kubernetes manifests | 52 | 218 | 254 |
-| CI workflows | 52 | 246 | 255 |
-| JSON-like flow data | 39 | 173 | 158 |
-| Text (quoted, folded and literal scalars) | 66 | 322 | 650 |
+| Kubernetes manifests | 52 | 216 | 293 |
+| CI workflows | 53 | 233 | 277 |
+| JSON-like flow data | 38 | 176 | 199 |
+| Text (quoted, folded and literal scalars) | 66 | 309 | 628 |
 
 The output sizes are similar: within about 10% of each other and of the
 input, except for the JSON-like corpus (8.4 MB of input). igname writes it
@@ -386,9 +414,9 @@ corpus). rapidyaml also parses in place, so it needs a writable copy of the
 input unless the caller already has one; that copy is not counted here.
 
 **Emitting.** With the output discarded, the emitters' own working memory
-is small and does not grow with the document: about 96 KiB for igname
-(its output buffer, at most 64 KiB, and scratch space for scalars; 5 KiB
-for a 3 KB document), about 120 KiB for
+is small and does not grow with the document: about 105 KiB for igname
+(its output buffer, at most 64 KiB, scratch space for scalars and the
+8.5 KiB table of recent keys; 13 KiB for a 3 KB document), about 120 KiB for
 libyaml (which also makes 2.4 to 3.7 million allocations for the events it
 consumes), and 4 KiB for rapidyaml writing to a `FILE*`.
 

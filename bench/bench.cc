@@ -16,6 +16,8 @@
 //   format   parse and emit to a string (reformatting), per input byte
 //   emit     emit the tree built by `tree` with Null/Bool/Int/Double/String
 //            calls, the way a binding serializes values, per output byte
+//   keys     the same, with string keys written with Key() from keys
+//            prepared beforehand (as a binding might per object shape)
 
 #include <igname/emitter.hpp>
 
@@ -179,6 +181,7 @@ struct Node {
   int64_t integer = 0;
   std::string text;
   std::vector<std::shared_ptr<Node>> items;  // seq items, or map k/v pairs
+  const igname::PreparedKey* key = nullptr;  // for the `keys` measurement
 };
 
 struct TreeHandler : igname::BaseHandler {
@@ -238,6 +241,10 @@ struct TreeHandler : igname::BaseHandler {
 
 template <typename E>
 void EmitNode(E& e, const Node& node) {
+  if (node.key) {
+    e.Key(*node.key);
+    return;
+  }
   if (node.is_map || node.is_seq) {
     node.is_map ? e.BeginMapping() : e.BeginSequence();
     for (const auto& item : node.items) EmitNode(e, *item);
@@ -296,6 +303,48 @@ double MeasureEmit(const std::string& input, int iterations) {
   return out.size() / best / (1024.0 * 1024.0);
 }
 
+// Prepares every string mapping key, once per distinct string.
+void PrepareKeys(Node& node,
+                 std::unordered_map<std::string, igname::PreparedKey>* keys) {
+  if (node.is_map) {
+    for (size_t i = 0; i < node.items.size(); i += 2) {
+      Node& k = *node.items[i];
+      if (k.is_map || k.is_seq || k.kind != igname::ScalarKind::kString) {
+        continue;
+      }
+      auto it = keys->find(k.text);
+      if (it == keys->end()) {
+        std::string unused;
+        const igname::Emitter<> e(&unused);
+        it = keys->emplace(k.text, e.PrepareKey(k.text)).first;
+      }
+      k.key = &it->second;
+    }
+  }
+  for (auto& item : node.items) PrepareKeys(*item, keys);
+}
+
+double MeasureEmitKeys(const std::string& input, int iterations) {
+  TreeHandler tree;
+  igname::Parse(input, tree);
+  std::unordered_map<std::string, igname::PreparedKey> keys;
+  for (const auto& doc : tree.documents) PrepareKeys(*doc, &keys);
+  double best = 1e30;
+  std::string out;
+  for (int i = 0; i < iterations; ++i) {
+    out.clear();
+    const auto start = std::chrono::steady_clock::now();
+    igname::Emitter<> e(&out);
+    for (const auto& doc : tree.documents) EmitNode(e, *doc);
+    if (!e.Finish()) {
+      fprintf(stderr, "emit failed: %s\n", e.result().message);
+      exit(1);
+    }
+    best = std::min(best, Seconds(start));
+  }
+  return out.size() / best / (1024.0 * 1024.0);
+}
+
 template <typename MakeHandler>
 double Measure(const std::string& input, int iterations, MakeHandler make) {
   double best = 1e30;
@@ -335,9 +384,10 @@ void Run(const std::string& name, const std::string& input, int iterations) {
                    : 0;
   const double format = want("format") ? MeasureFormat(input, iterations) : 0;
   const double emit = want("emit") ? MeasureEmit(input, iterations) : 0;
-  printf("%-14s %8.1f KiB %10.1f %10.1f %10.1f %10.1f %10.1f\n",
+  const double keys = want("keys") ? MeasureEmitKeys(input, iterations) : 0;
+  printf("%-14s %8.1f KiB %10.1f %10.1f %10.1f %10.1f %10.1f %10.1f\n",
          name.c_str(), input.size() / 1024.0, events, resolve, tree, format,
-         emit);
+         emit, keys);
 }
 
 }  // namespace
@@ -398,8 +448,8 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-  printf("%-14s %12s %10s %10s %10s %10s %10s   (MiB/s, best of %d)\n",
-         "input", "size", "events", "resolve", "tree", "format", "emit",
+  printf("%-14s %12s %10s %10s %10s %10s %10s %10s   (MiB/s, best of %d)\n",
+         "input", "size", "events", "resolve", "tree", "format", "emit", "keys",
          iterations);
   for (const auto& [name, data] : inputs) {
     if (only_corpus.empty() || only_corpus == name) {

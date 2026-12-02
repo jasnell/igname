@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -661,64 +662,259 @@ static void TestNonStringPrefilter() {
   }
 }
 
-// AnalyzeString() skips 8 bytes at a time in long strings. Every byte, and
-// every pair of bytes, must be seen the same wherever it falls; strings of 3
-// or 4 bytes only take the byte-at-a-time path.
+// AnalyzeString() skips bytes 8 at a time, and checks strings of 4 to 7
+// bytes and the tails of longer ones with overlapping words. Every byte, and
+// every pair of bytes, must be seen as AnalyzeString<false>() (which examines
+// every byte) sees it, wherever it falls.
 static void TestAnalyzeStringSkip() {
-  const auto same = [](const igname::detail::StringAnalysis& a,
-                       const igname::detail::StringAnalysis& b) {
+  const auto equal = [](const igname::detail::StringAnalysis& a,
+                        const igname::detail::StringAnalysis& b) {
     return a.plain_block == b.plain_block && a.plain_flow == b.plain_flow &&
            a.newline == b.newline && a.escape == b.escape &&
            a.non_ascii == b.non_ascii;
   };
+  // non_ascii and escape, computed directly.
+  const auto check = [](std::string_view s,
+                        const igname::detail::StringAnalysis& a) {
+    bool non_ascii = false, escape = false;
+    const auto at = [&](size_t i) -> uint8_t {
+      return i < s.size() ? static_cast<uint8_t>(s[i]) : 0;
+    };
+    for (size_t i = 0; i < s.size(); ++i) {
+      const uint8_t c = at(i), c1 = at(i + 1), c2 = at(i + 2);
+      if (c >= 0x80) non_ascii = true;
+      if ((c < 0x20 && c != '\t' && c != '\n') || c == 0x7F ||
+          (c == 0xC2 && c1 <= 0x9F) ||  // as the emitter: also invalid UTF-8
+          (c == 0xE2 && c1 == 0x80 && (c2 == 0xA8 || c2 == 0xA9)) ||
+          (c == 0xEF && c1 == 0xBB && c2 == 0xBF) ||
+          (c == 0xEF && c1 == 0xBF && (c2 == 0xBE || c2 == 0xBF))) {
+        escape = true;
+      }
+    }
+    return a.non_ascii == non_ascii && a.escape == escape;
+  };
+  // The copying variant must also copy exactly the string.
+  char copy[64];
+  const auto same = [&](std::string_view s) {
+    const auto b = igname::detail::AnalyzeString<false>(s);
+    memset(copy, 0x5A, sizeof(copy));
+    const auto c = igname::detail::AnalyzeString<true, true>(s, copy + 1);
+    return equal(igname::detail::AnalyzeString(s), b) && equal(c, b) &&
+           check(s, b) && memcmp(copy + 1, s.data(), s.size()) == 0 &&
+           copy[0] == 0x5A && copy[s.size() + 1] == 0x5A;
+  };
   bool ok = true;
+  // One byte at every position of strings of 1 to 40 bytes.
   for (int c = 0; c < 256 && ok; ++c) {
-    const std::string mid(1, static_cast<char>(c));
-    const auto want = igname::detail::AnalyzeString("a" + mid + "a");
-    for (size_t k = 1; k < 20 && ok; ++k) {
-      for (size_t m = 1; m < 20 && ok; ++m) {
-        ok = same(igname::detail::AnalyzeString(std::string(k, 'a') + mid +
-                                                std::string(m, 'a')),
-                  want);
+    for (size_t len = 1; len <= 40 && ok; ++len) {
+      for (size_t k = 0; k < len && ok; ++k) {
+        std::string s(len, 'a');
+        s[k] = static_cast<char>(c);
+        ok = same(s);
       }
     }
   }
+  // Two adjacent bytes at every position of strings of 2 to 9, 16 and 17
+  // bytes: the short and tail windows, and the 8-byte loop.
   for (int c = 0; c < 256 && ok; ++c) {
     for (int d = 0; d < 256 && ok; ++d) {
-      const std::string mid = {static_cast<char>(c), static_cast<char>(d)};
-      const auto want = igname::detail::AnalyzeString("a" + mid + "a");
-      for (size_t k = 1; k < 10 && ok; ++k) {
-        ok = same(igname::detail::AnalyzeString(std::string(k, 'a') + mid +
-                                                std::string(17 - k, 'a')),
-                  want);
+      for (size_t len : {2, 3, 4, 5, 6, 7, 8, 9, 16, 17}) {
+        for (size_t k = 0; k + 2 <= len && ok; ++k) {
+          std::string s(len, 'a');
+          s[k] = static_cast<char>(c);
+          s[k + 1] = static_cast<char>(d);
+          ok = same(s);
+        }
+      }
+    }
+  }
+  // Three bytes starting with a lead byte (or a continuation byte), at
+  // every position of strings of 3 to 9 and 17 bytes.
+  for (int c : {0x80, 0xC2, 0xC3, 0xD0, 0xE2, 0xE3, 0xEF, 0xF0}) {
+    for (int d = 0; d < 256 && ok; ++d) {
+      for (int e = 0; e < 256 && ok; ++e) {
+        for (size_t len : {3, 4, 5, 6, 7, 8, 9, 17}) {
+          for (size_t k = 0; k + 3 <= len && ok; ++k) {
+            std::string s(len, 'a');
+            s[k] = static_cast<char>(c);
+            s[k + 1] = static_cast<char>(d);
+            s[k + 2] = static_cast<char>(e);
+            ok = same(s);
+          }
+        }
       }
     }
   }
   EXPECT(ok);
 }
 
+// Strings with every kind of special case for choosing a style.
+static const char* const kTestStrings[] = {
+    "", "a", "true", "False", "NULL", "~", "-", "--", "---", "- -", "?",
+    "? a", ":", "::", "a:", ":a", "a: b", "a :b", "#", "a #", "a#", "[", "]",
+    "{", "}", ",", "a,b", "a, b", "&", "*", "!", "|", ">", "'", "\"", "%",
+    "@", "`", " ", "  a", "a  ", "\t", "a\tb", "\ta", "a\n", "\na", "a\n\nb",
+    "\n\n", " \n", "a\n ", "a \nb", "\n a", "  \n  b", "1", "-1", "+1", ".5",
+    "1e3", "0o17", "0x", "0xG", ".inf", "-.Inf", ".NaN", "1.", "1_000",
+    "12:30", "2001-12-14t21:59:43.10-05:00", "yes", "No", "on", "OFF", "y",
+    "<<", "=", "...", "... a", "--- a", "a\x01", "\x7F", "\xC2\x85",
+    "\xC2\xA0", "\xE2\x80\xA8", "\xEF\xBB\xBF", "\xEF\xBF\xBF",
+    "\xF0\x9F\x98\x80", "a'b", "'a", "a\\b", "\\", "\"a\nb\"", "-\n-",
+    "a\r\nb", "a\rb", "#\n#", "a\n#b", "a\n- b", "a\n---\nb", "a\n...\nb",
+    "\xC3\xA9t\xC3\xA9", "!a", "&a", "*a",
+};
+
 static void TestStringRoundTrips() {
-  const char* strings[] = {
-      "", "a", "true", "False", "NULL", "~", "-", "--", "---", "- -", "?",
-      "? a", ":", "::", "a:", ":a", "a: b", "a :b", "#", "a #", "a#", "[", "]",
-      "{", "}", ",", "a,b", "a, b", "&", "*", "!", "|", ">", "'", "\"", "%",
-      "@", "`", " ", "  a", "a  ", "\t", "a\tb", "\ta", "a\n", "\na", "a\n\nb",
-      "\n\n", " \n", "a\n ", "a \nb", "\n a", "  \n  b", "1", "-1", "+1", ".5",
-      "1e3", "0o17", "0x", "0xG", ".inf", "-.Inf", ".NaN", "1.", "1_000",
-      "12:30", "2001-12-14t21:59:43.10-05:00", "yes", "No", "on", "OFF", "y",
-      "<<", "=", "...", "... a", "--- a", "a\x01", "\x7F", "\xC2\x85",
-      "\xC2\xA0", "\xE2\x80\xA8", "\xEF\xBB\xBF", "\xEF\xBF\xBF",
-      "\xF0\x9F\x98\x80", "a'b", "'a", "a\\b", "\\", "\"a\nb\"", "-\n-",
-      "a\r\nb", "a\rb", "#\n#", "a\n#b", "a\n- b", "a\n---\nb", "a\n...\nb",
-      "\xC3\xA9t\xC3\xA9", "!a", "&a", "*a",
-  };
   igname::EmitOptions ascii;
   ascii.escape_non_ascii = true;
-  for (const char* s : strings) {
+  for (const char* s : kTestStrings) {
     ExpectStringRoundTrip(s);
     ExpectStringRoundTrip(s, ascii);
   }
   ExpectStringRoundTrip(std::string_view("\0", 1));
+}
+
+// Key(PrepareKey(s)) writes exactly what String(s) writes, in block and flow
+// mappings, with every option that affects keys, and falls back to String()
+// where the prepared form does not apply.
+static void TestPreparedKeys() {
+  std::vector<std::string> keys(std::begin(kTestStrings),
+                                std::end(kTestStrings));
+  keys.push_back(std::string("\0", 1));
+  keys.push_back(std::string(1019, 'k'));  // implicit (1019 + 4 bytes)
+  keys.push_back(std::string(1021, 'k'));  // explicit "?"
+  keys.push_back(std::string(1010, 'k') + "'");  // explicit once quoted
+  keys.push_back("\xC3");  // invalid UTF-8
+  keys.push_back("a\xC3");
+  // Writes s as a key in a block mapping, a flow mapping, a sequence (not a
+  // key position) and at the top level.
+  const auto write = [](igname::Emitter<>& e, const auto& key) {
+    e.BeginMapping();
+    key();
+    e.Int(1);
+    e.String("flow");
+    e.BeginMapping(igname::CollectionStyle::kFlow);
+    key();
+    e.Int(2);
+    key();
+    e.BeginSequence();
+    key();
+    e.EndSequence();
+    e.EndMapping();
+    e.String("seq");
+    e.BeginSequence();
+    key();
+    e.EndSequence();
+    e.EndMapping();
+    key();
+    return e.Finish();
+  };
+  for (int flags = 0; flags < 4; ++flags) {
+    igname::EmitOptions options;
+    options.escape_non_ascii = flags & 1;
+    options.quote_yaml11 = flags & 2;
+    igname::EmitOptions other = options;
+    other.quote_yaml11 = !options.quote_yaml11;
+    for (const std::string& key : keys) {
+      std::string want, got, got_other;
+      igname::Emitter<> a(&want, options);
+      const bool want_ok = write(a, [&] { a.String(key); });
+      igname::Emitter<> b(&got, options);
+      const igname::PreparedKey k = b.PrepareKey(key);
+      EXPECT(k.text() == key);
+      const bool got_ok = write(b, [&] { b.Key(k); });
+      EXPECT(want_ok == got_ok);
+      EXPECT(a.result().error == b.result().error);
+      EXPECT(a.ascii_only() == b.ascii_only());
+      EXPECT_STR(got, want);
+      // Prepared with other options: Key() falls back to String().
+      igname::Emitter<> c(&got_other, options);
+      const igname::PreparedKey ko = igname::Emitter<>(&got_other, other)
+                                         .PrepareKey(key);
+      write(c, [&] { c.Key(ko); });
+      EXPECT_STR(got_other, want);
+    }
+  }
+  // A default-constructed key is the empty string.
+  std::string want, got;
+  igname::Emitter<> a(&want), b(&got);
+  write(a, [&] { a.String(""); });
+  write(b, [&] { b.Key(igname::PreparedKey()); });
+  EXPECT(got == want);
+}
+
+// Keys written plain are remembered and written again without being
+// examined. One emitter's output must equal that of fresh emitters (whose
+// cache is empty) document by document: for every test string, as a key in
+// block and flow mappings, through String() and the parser, after many
+// different keys (so that the cache backs off) and with every option that
+// affects keys.
+static void TestKeyCache() {
+  std::vector<std::string> keys(std::begin(kTestStrings),
+                                std::end(kTestStrings));
+  for (int i = 0; i < 600; ++i) keys.push_back("key" + std::to_string(i));
+  for (const char* s : kTestStrings) keys.push_back(s);
+  keys.push_back(std::string(32, 'k'));
+  keys.push_back(std::string(33, 'k'));
+  // A document with `key` in a block mapping and a flow mapping.
+  const auto document = [](Emitter& e, const std::string& key, int which) {
+    e.BeginDocument();
+    if (which == 0) {
+      e.BeginMapping();
+      e.String(key);
+      e.Int(1);
+      e.EndMapping();
+    } else {
+      e.BeginMapping(igname::CollectionStyle::kFlow);
+      e.String(key);
+      e.Int(2);
+      e.EndMapping();
+    }
+    e.EndDocument();
+  };
+  for (int flags = 0; flags < 4; ++flags) {
+    igname::EmitOptions options;
+    options.escape_non_ascii = flags & 1;
+    options.quote_yaml11 = flags & 2;
+    options.explicit_document_start = true;
+    std::string all, want;
+    Emitter e(&all, options);
+    for (int round = 0; round < 3; ++round) {
+      for (const std::string& key : keys) {
+        for (int which = 0; which < 2; ++which) {
+          document(e, key, which);
+          std::string one;
+          Emitter fresh(&one, options);
+          document(fresh, key, which);
+          fresh.Finish();
+          want += one;
+        }
+      }
+    }
+    e.Finish();
+    EXPECT(all == want);
+    // Through the parser: plain keys stay plain where String() quotes.
+    const char* documents[] = {
+        "{yes: 1}", "{\"yes\": 1}", "yes: 1", "'yes': 1", "a,b: 1",
+        "{\"a,b\": 1}", "'1': 1", "1: 1", "[{a,b: 1}]",
+    };
+    std::string input, separately;
+    for (int i = 0; i < 3; ++i) {
+      for (const char* d : documents) {
+        input += "---\n";
+        input += d;
+        input += "\n";
+        std::string one;
+        Emitter fresh(&one, options);
+        EXPECT(igname::Parse(d, fresh) && fresh.Finish());
+        separately += one;
+      }
+    }
+    std::string reformatted;
+    Emitter r(&reformatted, options);
+    EXPECT(igname::Parse(input, r) && r.Finish());
+    EXPECT_STR(reformatted, separately);
+  }
 }
 
 // --- Suite round trip -------------------------------------------------------
@@ -821,6 +1017,8 @@ int main(int argc, char** argv) {
   TestLargeOutput();
   TestNonStringPrefilter();
   TestAnalyzeStringSkip();
+  TestPreparedKeys();
+  TestKeyCache();
   bool verbose = false;
   for (int i = 1; i < argc; ++i) {
     if (std::string_view(argv[i]) == "-v") verbose = true;

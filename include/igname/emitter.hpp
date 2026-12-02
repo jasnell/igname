@@ -43,6 +43,14 @@
 #include <type_traits>
 #include <vector>
 
+// Forces inlining of small functions on hot paths (with GCC and Clang; with
+// MSVC, __forceinline warns (C4714) where it cannot be honored).
+#if defined(__GNUC__) || defined(__clang__)
+#define IGNAME_INLINE inline __attribute__((always_inline))
+#else
+#define IGNAME_INLINE inline
+#endif
+
 namespace igname {
 
 struct EmitOptions {
@@ -113,19 +121,40 @@ struct StringAnalysis {
 };
 
 // Bytes that need a closer look when analyzing a string: controls, line
-// breaks, ':', '#', flow indicators, DEL and non-ASCII.
+// breaks, ':', '#', flow indicators, DEL, and the lead bytes of the
+// non-ASCII characters that are escaped (C1 controls, LS/PS, BOM, U+FFFE/F).
 inline constexpr struct SpecialTable {
   bool v[256] = {};
   constexpr SpecialTable() {
     for (int c = 0; c < 0x20; ++c) v[c] = c != '\t';
-    for (int c = 0x7F; c < 256; ++c) v[c] = true;
+    for (int c : {0x7F, 0xC2, 0xE2, 0xEF}) v[c] = true;
     for (char c : {':', '#', ',', '[', ']', '{', '}'}) {
       v[static_cast<uint8_t>(c)] = true;
     }
   }
 } kSpecial;
 
-inline StringAnalysis AnalyzeString(std::string_view s) {
+// High bit set in (at least) the first byte of `w` that may be special (see
+// kSpecial), and in no byte unless some byte may be special. It may flag
+// extra bytes (tab, controls); callers look at flagged bytes one at a time.
+inline uint64_t SpecialMask(uint64_t w) {
+  // Setting bit 5 maps '[' to '{' and ']' to '}'; the other bytes it maps
+  // onto ':', '#', ',', '{' or '}' are controls, special anyway.
+  const uint64_t v = w | (kOnes * 0x20);
+  uint64_t m = ((w - kOnes * 0x20) & ~w & kHighs) | MatchByte(w, '\x7F') |
+               MatchByte(v, ':') | MatchByte(v, '#') | MatchByte(v, ',') |
+               MatchByte(v, '{') | MatchByte(v, '}');
+  if (w & kHighs) {  // rare in most documents
+    m |= MatchByte(w, '\xC2') | MatchByte(w, '\xE2') | MatchByte(w, '\xEF');
+  }
+  return m;
+}
+
+// kSkip = false examines every byte (for testing the skipping). With kCopy,
+// the string is also copied to `copy` (s.size() bytes) as it is examined.
+template <bool kSkip = true, bool kCopy = false>
+inline StringAnalysis AnalyzeString(std::string_view s,
+                                    char* copy = nullptr) {
   StringAnalysis a;
   const size_t n = s.size();
   if (n == 0) {
@@ -153,27 +182,53 @@ inline StringAnalysis AnalyzeString(std::string_view s) {
     a.plain_block = a.plain_flow = false;
   }
   const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+  // Every byte is ORed into `seen` (as part of a word or on its own), to
+  // tell whether the string is ASCII.
+  uint64_t seen = 0;
   for (size_t i = 0; i < n; ++i) {
-    // Skip 8 bytes at a time while none can be special. The mask may flag
-    // extra bytes (tab, controls); the byte loop below sorts those out.
-    while (n - i >= 8) {
+    // Skip 8 bytes at a time while none can be special.
+    while (kSkip && n - i >= 8) {
+      if constexpr (kCopy) memcpy(copy + i, s.data() + i, 8);
       const uint64_t w = LoadWord(s.data() + i);
-      // Setting bit 5 maps '[' to '{' and ']' to '}'; the other bytes it
-      // maps onto ':', '#', ',', '{' or '}' are controls, special anyway.
-      const uint64_t v = w | (kOnes * 0x20);
-      const uint64_t m = (w & kHighs) | ((w - kOnes * 0x20) & ~w & kHighs) |
-                         MatchByte(w, '\x7F') | MatchByte(v, ':') |
-                         MatchByte(v, '#') | MatchByte(v, ',') |
-                         MatchByte(v, '{') | MatchByte(v, '}');
+      seen |= w;
+      const uint64_t m = SpecialMask(w);
       if (m) {
         i += static_cast<size_t>(FirstByte(m));
         break;
       }
       i += 8;
     }
-    while (i < n && !kSpecial.v[p[i]]) ++i;
+    if (kSkip && n - i < 8 && n >= 4) {
+      // Fewer than 8 bytes left: if no byte of a word covering them (the
+      // last 8 bytes, or for a short string two overlapping halves) may be
+      // special, there is nothing more to find.
+      uint64_t w;
+      if (n >= 8) {
+        w = LoadWord(s.data() + n - 8);
+        if constexpr (kCopy) memcpy(copy + n - 8, s.data() + n - 8, 8);
+      } else {
+        uint32_t lo, hi;
+        memcpy(&lo, s.data(), 4);
+        memcpy(&hi, s.data() + n - 4, 4);
+        if constexpr (kCopy) {
+          memcpy(copy, &lo, 4);
+          memcpy(copy + n - 4, &hi, 4);
+        }
+        w = uint64_t{hi} << 32 | lo;
+      }
+      seen |= w;
+      if (SpecialMask(w) == 0) break;
+    }
+    // Every byte is copied either as part of a word above, or here.
+    while (i < n && !kSpecial.v[p[i]]) {
+      if constexpr (kCopy) copy[i] = s[i];
+      seen |= p[i];
+      ++i;
+    }
     if (i == n) break;
     const uint8_t c = p[i];
+    if constexpr (kCopy) copy[i] = s[i];
+    seen |= c;
     if (c < 0x80) {
       if (c == '\n') {
         a.newline = true;
@@ -195,7 +250,6 @@ inline StringAnalysis AnalyzeString(std::string_view s) {
       }
       continue;
     }
-    a.non_ascii = true;
     const uint8_t c1 = i + 1 < n ? p[i + 1] : 0;
     const uint8_t c2 = i + 2 < n ? p[i + 2] : 0;
     // C1 controls (including NEL), LS/PS (line breaks in YAML 1.1), BOM and
@@ -208,6 +262,7 @@ inline StringAnalysis AnalyzeString(std::string_view s) {
       a.plain_block = a.plain_flow = false;
     }
   }
+  a.non_ascii = (seen & kHighs) != 0;
   return a;
 }
 
@@ -262,6 +317,148 @@ inline bool IsYaml11Ambiguous(std::string_view s) {
   return true;
 }
 
+// Remembers recently written short keys that were written plain, so that a
+// key repeated in many mappings (the property names of many objects of the
+// same shape) is examined only once. Entries are found by a hash and matched
+// by length and content, so the result never depends on where the caller's
+// string lives. `context` is a bit for what was checked (block or flow
+// mapping, string or parser scalar); the options do not change during an
+// emitter's lifetime.
+class KeyCache {
+ public:
+  static constexpr size_t kMaxKey = 32;
+
+  // True if `key` was remembered for `context`. Otherwise, Remember() may
+  // store it next.
+  IGNAME_INLINE bool Find(std::string_view key, uint8_t context) {
+    pending_ = nullptr;
+    const size_t n = key.size();
+    if (n == 0 || n > kMaxKey) return false;
+    if (skip_ > 0) {
+      --skip_;
+      return false;
+    }
+    if (++window_ == kWindow) {
+      // Mostly misses (keys that do not repeat): stop looking for a while.
+      if (hits_ < kWindow / 8) skip_ = kBackOff;
+      window_ = hits_ = 0;
+    }
+    if (!entries_) entries_.reset(new Entry[kEntries]());
+    Entry& e = entries_[Hash(key)];
+    if (e.len == n && (e.contexts & context) && Equal(e.text, key.data(), n)) {
+      ++hits_;
+      return true;
+    }
+    pending_ = &e;
+    return false;
+  }
+
+  // Remembers the key just looked up with Find() for `context`.
+  void Remember(std::string_view key, uint8_t context) {
+    Entry* e = pending_;
+    if (e == nullptr) return;
+    pending_ = nullptr;
+    const size_t n = key.size();
+    if (e->len != n || !Equal(e->text, key.data(), n)) {
+      e->len = static_cast<uint8_t>(n);
+      e->contexts = 0;
+      Copy(e->text, key.data(), n);
+    }
+    e->contexts |= context;
+  }
+
+ private:
+  static constexpr size_t kEntries = 256;
+  static constexpr uint32_t kWindow = 256;
+  static constexpr uint32_t kBackOff = 8192;  // lookups skipped
+
+  struct Entry {
+    uint8_t len;
+    uint8_t contexts;
+    char text[kMaxKey];
+  };
+
+  static uint64_t Load8(const char* p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+  }
+  static uint64_t Load4(const char* p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+  }
+  static void Store8(char* p, uint64_t v) { memcpy(p, &v, 8); }
+  static void Store4(char* p, uint64_t v) {
+    const auto w = static_cast<uint32_t>(v);
+    memcpy(p, &w, 4);
+  }
+
+  // 1 <= n <= kMaxKey for the functions below. They use overlapping loads
+  // within the n bytes.
+  IGNAME_INLINE static size_t Hash(std::string_view s) {
+    const char* p = s.data();
+    const size_t n = s.size();
+    uint64_t h;
+    if (n >= 8) {
+      h = Load8(p) * 0x9E3779B97F4A7C15ULL ^
+          (Load8(p + n - 8) + n) * 0xC2B2AE3D27D4EB4FULL;
+    } else if (n >= 4) {
+      h = (Load4(p) << 32 | Load4(p + n - 4)) * 0x9E3779B97F4A7C15ULL ^ n;
+    } else {
+      h = (uint64_t{static_cast<uint8_t>(p[0])} << 16 |
+           uint64_t{static_cast<uint8_t>(p[n / 2])} << 8 |
+           uint64_t{static_cast<uint8_t>(p[n - 1])} | n << 24) *
+          0x9E3779B97F4A7C15ULL;
+    }
+    return static_cast<size_t>(h >> 56);  // kEntries = 256
+  }
+  IGNAME_INLINE static bool Equal(const char* a, const char* b, size_t n) {
+    if (n >= 16) {
+      return ((Load8(a) ^ Load8(b)) | (Load8(a + 8) ^ Load8(b + 8)) |
+              (Load8(a + n - 16) ^ Load8(b + n - 16)) |
+              (Load8(a + n - 8) ^ Load8(b + n - 8))) == 0;
+    }
+    if (n >= 8) {
+      return ((Load8(a) ^ Load8(b)) | (Load8(a + n - 8) ^ Load8(b + n - 8))) ==
+             0;
+    }
+    if (n >= 4) {
+      return ((Load4(a) ^ Load4(b)) | (Load4(a + n - 4) ^ Load4(b + n - 4))) ==
+             0;
+    }
+    return a[0] == b[0] && a[n / 2] == b[n / 2] && a[n - 1] == b[n - 1];
+  }
+  static void Copy(char* d, const char* s, size_t n) {
+    if (n >= 16) {
+      const uint64_t a = Load8(s), b = Load8(s + 8), c = Load8(s + n - 16),
+                     e = Load8(s + n - 8);
+      Store8(d, a);
+      Store8(d + 8, b);
+      Store8(d + n - 16, c);
+      Store8(d + n - 8, e);
+    } else if (n >= 8) {
+      const uint64_t a = Load8(s), b = Load8(s + n - 8);
+      Store8(d, a);
+      Store8(d + n - 8, b);
+    } else if (n >= 4) {
+      const uint64_t a = Load4(s), b = Load4(s + n - 4);
+      Store4(d, a);
+      Store4(d + n - 4, b);
+    } else {
+      d[0] = s[0];
+      d[n / 2] = s[n / 2];
+      d[n - 1] = s[n - 1];
+    }
+  }
+
+  std::unique_ptr<Entry[]> entries_;  // allocated on first use
+  Entry* pending_ = nullptr;
+  uint32_t window_ = 0;  // lookups in the current window
+  uint32_t hits_ = 0;    // hits in the current window
+  uint32_t skip_ = 0;    // lookups left to skip
+};
+
 inline void FormatDouble(double v, std::string* out) {
   if (std::isnan(v)) {
     out->append(".nan");
@@ -302,6 +499,25 @@ inline void FormatDouble(double v, std::string* out) {
 }
 
 }  // namespace detail
+
+// A mapping key formatted once, for writing many times with Emitter::Key()
+// (see Emitter::PrepareKey). Holds copies; independent of the input string.
+class PreparedKey {
+ public:
+  PreparedKey() = default;
+  // The key's text, as given to PrepareKey().
+  const std::string& text() const { return text_; }
+
+ private:
+  template <typename>
+  friend class Emitter;
+  std::string text_;
+  std::string block_;  // as written in a block mapping
+  std::string flow_;   // as written in a flow mapping
+  uint8_t options_ = 0;  // the options it was formatted with
+  bool valid_ = false;   // valid UTF-8
+  bool ascii_ = true;
+};
 
 template <typename Sink = StringSink>
 class Emitter {
@@ -381,6 +597,49 @@ class Emitter {
   bool String(std::string_view value, const Properties& props = {}) {
     return Scalar(value, Mode::kString, props);
   }
+  // Formats a string for use as a mapping key, once. Key(k) then writes
+  // exactly what String(k.text()) would, without examining the string again.
+  // Meant for keys that repeat, such as the property names of many objects
+  // of the same shape. A prepared key may be used with any emitter; with one
+  // whose options affect keys differently, Key() falls back to String().
+  PreparedKey PrepareKey(std::string_view text) const {
+    PreparedKey k;
+    k.text_.assign(text);
+    k.options_ = KeyOptions();
+    const auto a = detail::AnalyzeString(text);
+    if (a.non_ascii &&
+        detail::ValidateUtf8(text.data(), text.size()) != text.size()) {
+      return k;  // Key() reports the error
+    }
+    k.valid_ = true;
+    k.ascii_ = !a.non_ascii;
+    Slot slot;
+    slot.key = true;
+    k.block_ = FormatKey(text, a, slot);
+    slot.flow = true;
+    k.flow_ = FormatKey(text, a, slot);
+    return k;
+  }
+  // Writes a prepared key: the same as String(k.text()).
+  bool Key(const PreparedKey& k) {
+    if (!ok_) return false;
+    if (!k.valid_ || k.options_ != KeyOptions() || stack_.empty() ||
+        !IsKeyPosition(stack_.back())) {
+      return String(k.text_);
+    }
+    Frame& f = stack_.back();
+    const std::string& text =
+        f.kind == Kind::kFlowMapping ? k.flow_ : k.block_;
+    KeyPrefix(f);
+    if (text.size() + 4 > kMaxImplicitKey) {
+      Indicator("?");
+      f.explicit_key = true;
+    }
+    if (!k.ascii_) ascii_only_ = false;
+    Text(text);
+    return NodeDone();
+  }
+
   // Text written as a plain scalar, for example the digits of an integer
   // that does not fit in int64_t. Fails if the text cannot be plain.
   bool RawScalar(std::string_view text, const Properties& props = {}) {
@@ -636,6 +895,23 @@ class Emitter {
     pending_space_ = true;
   }
 
+  // Text(), for a single character.
+  void Char(char c) {
+    const int k = pending_space_ ? 2 : 1;
+    char* d = Room(2);
+    d[0] = ' ';
+    d[k - 1] = c;
+    out_len_ += static_cast<size_t>(k);
+    column_ += k;
+    pending_space_ = false;
+    line_has_content_ = true;
+  }
+
+  void IndicatorChar(char c) {
+    Char(c);
+    pending_space_ = true;
+  }
+
   bool Error(EmitError error, const char* message) {
     if (ok_) {
       ok_ = false;
@@ -662,6 +938,10 @@ class Emitter {
 
   // Checks that a node may be written and returns its parent frame.
   bool Prepare(Frame** parent) {
+    if (stack_.size() > 1) {  // inside a collection: the common case
+      *parent = &stack_.back();
+      return true;
+    }
     if (stack_.empty()) {
       if (!StartDocument(false)) return false;
     } else if (stack_.size() == 1 && stack_[0].count > 0) {
@@ -683,7 +963,7 @@ class Emitter {
   // Writes what precedes a mapping key.
   bool KeyPrefix(Frame& f) {
     if (f.kind == Kind::kFlowMapping) {
-      if (f.count > 0) Indicator(",");
+      if (f.count > 0) IndicatorChar(',');
     } else if (f.count > 0 || !f.inline_start) {
       LineFor(f.indent);
     }
@@ -702,7 +982,7 @@ class Emitter {
         break;
       case Kind::kBlockSequence:
         if (f.count > 0 || !f.inline_start) LineFor(f.indent);
-        Indicator("-");
+        IndicatorChar('-');
         slot->n = f.indent;
         slot->compact = true;
         break;
@@ -713,33 +993,28 @@ class Emitter {
           Indicator(":");
           slot->compact = true;
         } else {
-          Text(f.key_alias ? " :" : ":");
-          pending_space_ = true;
+          if (f.key_alias) Text(" ");
+          IndicatorChar(':');
           slot->implicit_value = true;
         }
         break;
       case Kind::kFlowSequence:
-        if (f.count > 0) Indicator(",");
+        if (f.count > 0) IndicatorChar(',');
         slot->flow = true;
         break;
       case Kind::kFlowMapping:
-        Text(f.key_alias ? " :" : ":");
-        pending_space_ = true;
+        if (f.key_alias) Text(" ");
+        IndicatorChar(':');
         slot->flow = true;
         break;
     }
     return true;
   }
 
-  // Updates the parent after a complete node.
+  // Updates the parent after a complete node. (KeyPrefix() resets the key
+  // flags before the next key.)
   bool NodeDone() {
-    Frame& f = stack_.back();
-    ++f.count;
-    if ((f.kind == Kind::kBlockMapping || f.kind == Kind::kFlowMapping) &&
-        f.count % 2 == 0) {
-      f.explicit_key = false;
-      f.key_alias = false;
-    }
+    ++stack_.back().count;
     return ok_;
   }
 
@@ -916,53 +1191,134 @@ class Emitter {
     if (!ok_ || !CheckProperties(props)) return false;
     // With a tag, the tag decides the type, not the style.
     if (mode == Mode::kString && !props.tag.empty()) mode = Mode::kTagged;
-    const auto a = mode == Mode::kTrusted ? detail::StringAnalysis{}
-                                          : detail::AnalyzeString(value);
+    Frame* f;
+    if (!Prepare(&f)) return false;
+    if (IsKeyPosition(*f)) return KeyScalar(*f, value, mode, props);
+    Slot slot;
+    PlaceValue(*f, &slot);
+    WriteProperties(props);
+    if (mode == Mode::kTrusted) {
+      Text(value);
+      return NodeDone();
+    }
+    detail::StringAnalysis a;
+    const size_t n = value.size();
+    if (n <= kMaxBuffer / 2) {
+      // Copy the value into the buffer while analyzing it, as if it were
+      // written plain; the copy is kept only if it may be. (Nothing is
+      // written after an error: see FlushBuffer().)
+      const size_t space = pending_space_ ? 1 : 0;
+      char* d = Room(n + space);
+      a = detail::AnalyzeString<true, true>(value, d + space);
+      if (!CheckAnalyzed(value, a)) return false;
+      if (PlainAllowed(value, mode, a, slot)) {
+        if (space) d[0] = ' ';
+        out_len_ += n + space;
+        column_ += static_cast<int>(n + space);
+        pending_space_ = false;
+        line_has_content_ = true;
+        return NodeDone();
+      }
+    } else {
+      a = detail::AnalyzeString(value);
+      if (!CheckAnalyzed(value, a)) return false;
+      if (PlainAllowed(value, mode, a, slot)) {
+        Text(value);
+        return NodeDone();
+      }
+    }
+    switch (FormatNonPlain(value, mode, a, slot)) {
+      case Format::kPlain: break;  // not returned
+      case Format::kFormatted: Text(scratch_); break;
+      case Format::kLiteral: WriteLiteral(value, slot); break;
+      case Format::kError: return false;
+    }
+    return NodeDone();
+  }
+
+  // Checks that an analyzed string is valid UTF-8.
+  IGNAME_INLINE bool CheckAnalyzed(std::string_view value,
+                                   const detail::StringAnalysis& a) {
     if (a.non_ascii) {
       if (detail::ValidateUtf8(value.data(), value.size()) != value.size()) {
         return Error(EmitError::kInvalidUtf8, "invalid UTF-8");
       }
       ascii_only_ = false;
     }
-    Frame* f;
-    if (!Prepare(&f)) return false;
-    Slot slot;
-    const bool key = IsKeyPosition(*f);
-    if (key) {
-      slot.key = true;
-      slot.flow = f->kind == Kind::kFlowMapping;
+    return true;
+  }
+
+  // Analyzes a scalar and checks that it is valid UTF-8.
+  IGNAME_INLINE bool Analyze(std::string_view value, Mode mode,
+                             detail::StringAnalysis* a) {
+    if (mode == Mode::kTrusted) return true;
+    *a = detail::AnalyzeString(value);
+    return CheckAnalyzed(value, *a);
+  }
+
+  bool KeyScalar(Frame& f, std::string_view value, Mode mode,
+                 const Properties& props) {
+    // Short keys without properties that were written plain are remembered,
+    // and written again without being examined (see detail::KeyCache).
+    uint8_t context = 0;
+    if ((mode == Mode::kString || mode == Mode::kPlainEvent) &&
+        props.anchor.empty() && props.tag.empty()) {
+      context = static_cast<uint8_t>(
+          (f.kind == Kind::kFlowMapping ? 2 : 1)
+          << (mode == Mode::kPlainEvent ? 2 : 0));
+      if (key_cache_.Find(value, context)) {
+        KeyPrefix(f);
+        Text(value);
+        return NodeDone();
+      }
     }
+    detail::StringAnalysis a;
+    if (!Analyze(value, mode, &a)) return false;
+    Slot slot;
+    slot.key = true;
+    slot.flow = f.kind == Kind::kFlowMapping;
     // Keys are formatted before anything is written, so that a long key can
     // still get "?".
-    Format format = Format::kPlain;
-    if (key) {
-      format = FormatScalar(value, mode, a, slot);
-      if (format == Format::kError) return false;
-      KeyPrefix(*f);
-      const size_t size = format == Format::kPlain ? value.size()
-                                                   : scratch_.size();
-      // Implicit keys are limited to 1024 characters (with properties,
-      // allowing for percent-encoding of the tag); longer keys use "?".
-      if (size + props.anchor.size() + 3 * props.tag.size() + 4 >
-          kMaxImplicitKey) {
-        Indicator("?");
-        f->explicit_key = true;
-      }
-    } else {
-      if (!PlaceValue(*f, &slot)) return false;
+    const Format format = FormatScalar(value, mode, a, slot);
+    if (format == Format::kError) return false;
+    KeyPrefix(f);
+    const size_t size =
+        format == Format::kPlain ? value.size() : scratch_.size();
+    // Implicit keys are limited to 1024 characters (with properties,
+    // allowing for percent-encoding of the tag); longer keys use "?".
+    if (size + props.anchor.size() + 3 * props.tag.size() + 4 >
+        kMaxImplicitKey) {
+      Indicator("?");
+      f.explicit_key = true;
     }
     WriteProperties(props);
-    if (!key) {
-      format = FormatScalar(value, mode, a, slot);
-      if (format == Format::kError) return false;
-    }
-    switch (format) {
-      case Format::kPlain: Text(value); break;
-      case Format::kFormatted: Text(scratch_); break;
-      case Format::kLiteral: WriteLiteral(value, slot); break;
-      case Format::kError: break;
+    if (format == Format::kPlain) {
+      if (context != 0 && !a.non_ascii) key_cache_.Remember(value, context);
+      Text(value);
+    } else {
+      Text(scratch_);
     }
     return NodeDone();
+  }
+
+  // The options that affect how a key is formatted.
+  uint8_t KeyOptions() const {
+    return static_cast<uint8_t>((options_.escape_non_ascii ? 1 : 0) |
+                                (options_.quote_yaml11 ? 2 : 0));
+  }
+
+  // A string formatted as Scalar() formats a key (without properties).
+  std::string FormatKey(std::string_view text, const detail::StringAnalysis& a,
+                        const Slot& slot) const {
+    if (PlainAllowed(text, Mode::kString, a, slot)) return std::string(text);
+    std::string out;
+    const bool escape_all = options_.escape_non_ascii && a.non_ascii;
+    if (!a.newline && !a.escape && !escape_all) {
+      AppendSingleQuoted(text, &out);
+    } else {
+      AppendDoubleQuoted(text, &out);
+    }
+    return out;
   }
 
   bool PlainAllowed(std::string_view value, Mode mode,
@@ -987,6 +1343,12 @@ class Emitter {
   Format FormatScalar(std::string_view value, Mode mode,
                       const detail::StringAnalysis& a, const Slot& slot) {
     if (PlainAllowed(value, mode, a, slot)) return Format::kPlain;
+    return FormatNonPlain(value, mode, a, slot);
+  }
+
+  // FormatScalar() for a scalar that cannot be plain.
+  Format FormatNonPlain(std::string_view value, Mode mode,
+                        const detail::StringAnalysis& a, const Slot& slot) {
     if (mode == Mode::kRaw) {
       Error(EmitError::kInvalidArgument, "text cannot be a plain scalar");
       return Format::kError;
@@ -994,26 +1356,30 @@ class Emitter {
     scratch_.clear();
     const bool escape_all = options_.escape_non_ascii && a.non_ascii;
     if (!a.newline && !a.escape && !escape_all) {
-      scratch_.push_back('\'');
-      for (size_t start = 0;;) {
-        const size_t quote = value.find('\'', start);
-        if (quote == std::string_view::npos) {
-          scratch_.append(value.substr(start));
-          break;
-        }
-        scratch_.append(value.substr(start, quote + 1 - start));
-        scratch_.push_back('\'');
-        start = quote + 1;
-      }
-      scratch_.push_back('\'');
+      AppendSingleQuoted(value, &scratch_);
       return Format::kFormatted;
     }
     if (a.newline && !a.escape && !escape_all && !slot.flow && !slot.key &&
         LiteralOk(value, slot)) {
       return Format::kLiteral;
     }
-    AppendDoubleQuoted(value);
+    AppendDoubleQuoted(value, &scratch_);
     return Format::kFormatted;
+  }
+
+  static void AppendSingleQuoted(std::string_view value, std::string* out) {
+    out->push_back('\'');
+    for (size_t start = 0;;) {
+      const size_t quote = value.find('\'', start);
+      if (quote == std::string_view::npos) {
+        out->append(value.substr(start));
+        break;
+      }
+      out->append(value.substr(start, quote + 1 - start));
+      out->push_back('\'');
+      start = quote + 1;
+    }
+    out->push_back('\'');
   }
 
   // A literal block needs an indentation indicator when its first non-empty
@@ -1070,37 +1436,37 @@ class Emitter {
     }
   }
 
-  void AppendDoubleQuoted(std::string_view value) {
+  void AppendDoubleQuoted(std::string_view value, std::string* out) const {
     static constexpr char kHex[] = "0123456789ABCDEF";
     auto hex = [&](char prefix, uint32_t cp, int digits) {
-      scratch_.push_back('\\');
-      scratch_.push_back(prefix);
+      out->push_back('\\');
+      out->push_back(prefix);
       for (int i = digits - 1; i >= 0; --i) {
-        scratch_.push_back(kHex[(cp >> (i * 4)) & 15]);
+        out->push_back(kHex[(cp >> (i * 4)) & 15]);
       }
     };
-    scratch_.push_back('"');
+    out->push_back('"');
     for (size_t i = 0; i < value.size();) {
       const auto c = static_cast<uint8_t>(value[i]);
       if (c < 0x80) {
         ++i;
         switch (c) {
-          case '"': scratch_.append("\\\""); continue;
-          case '\\': scratch_.append("\\\\"); continue;
-          case '\0': scratch_.append("\\0"); continue;
-          case '\a': scratch_.append("\\a"); continue;
-          case '\b': scratch_.append("\\b"); continue;
-          case '\t': scratch_.append("\\t"); continue;
-          case '\n': scratch_.append("\\n"); continue;
-          case '\v': scratch_.append("\\v"); continue;
-          case '\f': scratch_.append("\\f"); continue;
-          case '\r': scratch_.append("\\r"); continue;
-          case 0x1B: scratch_.append("\\e"); continue;
+          case '"': out->append("\\\""); continue;
+          case '\\': out->append("\\\\"); continue;
+          case '\0': out->append("\\0"); continue;
+          case '\a': out->append("\\a"); continue;
+          case '\b': out->append("\\b"); continue;
+          case '\t': out->append("\\t"); continue;
+          case '\n': out->append("\\n"); continue;
+          case '\v': out->append("\\v"); continue;
+          case '\f': out->append("\\f"); continue;
+          case '\r': out->append("\\r"); continue;
+          case 0x1B: out->append("\\e"); continue;
           default:
             if (c < 0x20 || c == 0x7F) {
               hex('x', c, 2);
             } else {
-              scratch_.push_back(static_cast<char>(c));
+              out->push_back(static_cast<char>(c));
             }
             continue;
         }
@@ -1112,11 +1478,11 @@ class Emitter {
         cp = cp << 6 | (static_cast<uint8_t>(value[i + k]) & 0x3F);
       }
       if (cp == 0x85) {
-        scratch_.append("\\N");
+        out->append("\\N");
       } else if (cp == 0x2028) {
-        scratch_.append("\\L");
+        out->append("\\L");
       } else if (cp == 0x2029) {
-        scratch_.append("\\P");
+        out->append("\\P");
       } else if (cp < 0xA0) {
         hex('x', cp, 2);
       } else if (cp == 0xFEFF || cp == 0xFFFE || cp == 0xFFFF ||
@@ -1127,11 +1493,11 @@ class Emitter {
           hex('u', cp, 4);
         }
       } else {
-        scratch_.append(value.substr(i, len));
+        out->append(value.substr(i, len));
       }
       i += len;
     }
-    scratch_.push_back('"');
+    out->push_back('"');
   }
 
   Sink sink_;
@@ -1142,6 +1508,7 @@ class Emitter {
   std::unique_ptr<char[]> out_;  // output not yet written to the sink
   size_t out_len_ = 0;
   size_t out_cap_ = 0;
+  detail::KeyCache key_cache_;
   std::string scratch_;     // the formatted scalar being written
   std::string number_;      // the formatted double being written
   std::string tag_text_;    // the formatted property being written
