@@ -1,0 +1,5 @@
+/build/
+/test/yaml-test-suite/
+/build-cmake/
+/build-asan/
+/build-deps/

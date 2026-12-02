@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64 (GCC)
+            os: ubuntu-24.04
+            cxx: g++
+          - name: Linux x64 (Clang)
+            os: ubuntu-24.04
+            cxx: clang++
+          - name: Linux x64 (Clang, strtod fallback)
+            os: ubuntu-24.04
+            cxx: clang++
+            cxxflags: -DIGNAME_NO_FROM_CHARS
+          - name: Linux arm64 (GCC)
+            os: ubuntu-24.04-arm
+            cxx: g++
+          - name: macOS arm64 (Apple Clang)
+            os: macos-latest
+            cxx: clang++
+          - name: Windows x64 (MSVC)
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch the YAML test suite
+        shell: bash
+        run: test/fetch-suite.sh
+      - name: Configure
+        shell: bash
+        run: |
+          args=(-DCMAKE_BUILD_TYPE=Release -DIGNAME_WERROR=ON)
+          if [ -n "${{ matrix.cxx }}" ]; then
+            export CXX="${{ matrix.cxx }}"
+          fi
+          if [ -n "${{ matrix.cxxflags }}" ]; then
+            args+=(-DCMAKE_CXX_FLAGS="${{ matrix.cxxflags }}")
+          fi
+          cmake -S . -B build "${args[@]}"
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  sanitizers:
+    name: Linux x64 (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: test/fetch-suite.sh
+      - name: Configure
+        run: |
+          CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
+            -DIGNAME_SANITIZE=ON -DIGNAME_WERROR=ON
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure
+
+  optional-dependencies:
+    name: Linux x64 (simdutf + fast_float)
+    runs-on: ubuntu-24.04
+    env:
+      # The versions vendored by Node.js.
+      SIMDUTF_VERSION: 7.7.0
+      FAST_FLOAT_VERSION: 8.3.2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: test/fetch-suite.sh
+      - name: Fetch dependencies
+        run: |
+          mkdir -p "$RUNNER_TEMP/simdutf"
+          curl -fsSL -o "$RUNNER_TEMP/simdutf.zip" \
+            "https://github.com/simdutf/simdutf/releases/download/v${SIMDUTF_VERSION}/singleheader.zip"
+          unzip -q "$RUNNER_TEMP/simdutf.zip" -d "$RUNNER_TEMP/simdutf"
+          git -c advice.detachedHead=false clone --depth 1 \
+            --branch "v${FAST_FLOAT_VERSION}" \
+            https://github.com/fastfloat/fast_float.git "$RUNNER_TEMP/fast_float"
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DIGNAME_WERROR=ON \
+            -DIGNAME_SIMDUTF_DIR="$RUNNER_TEMP/simdutf" \
+            -DIGNAME_FAST_FLOAT_DIR="$RUNNER_TEMP/fast_float/include"
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure
+
+  big-endian:
+    name: Linux s390x (big-endian, emulated)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: test/fetch-suite.sh
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: s390x
+      - name: Build and test
+        run: |
+          docker run --rm --platform linux/s390x -v "$PWD:/src" -w /src \
+            ubuntu:24.04 bash -euc '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                g++ cmake make python3 > /dev/null
+              cmake -S . -B build-s390x -DCMAKE_BUILD_TYPE=Release \
+                -DIGNAME_WERROR=ON
+              cmake --build build-s390x --parallel --target \
+                igname_suite igname_unit igname_json
+              ctest --test-dir build-s390x --output-on-failure'
+
+  fuzz:
+    name: Fuzz (libFuzzer, 2 minutes)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: test/fetch-suite.sh
+      - name: Build
+        run: |
+          CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target igname_fuzz
+      - name: Fuzz
+        run: |
+          mkdir -p corpus seeds artifacts
+          find test/yaml-test-suite -name in.yaml | while read -r f; do
+            cp "$f" "seeds/$(echo "$f" | tr '/' '_')"
+          done
+          ./build/igname_fuzz -max_total_time=120 -timeout=10 -max_len=4096 \
+            -dict=test/yaml.dict -artifact_prefix=artifacts/ corpus seeds
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: artifacts/
