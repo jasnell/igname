@@ -151,6 +151,7 @@ debug: false
 | `Alias(name)` | an alias |
 | `BeginDocument()` / `EndDocument()` | optional; each top-level node otherwise starts a new document |
 | `Finish()` | ends the stream and flushes the output |
+| `Reset()` | nothing; starts a new stream (see below) |
 
 `props` (`igname::Properties`) carries an optional anchor and a full tag
 (`tag:yaml.org,2002:str`, `!local`, ...), written in shorthand where
@@ -186,6 +187,14 @@ time was 15-41% slower than emitting into one that was reserved beforehand
 growth also raises the peak memory (see [Memory use](#memory-use)). When
 the output size can be estimated (when reformatting, about the input size),
 reserve it; otherwise reuse the string.
+
+To emit many small documents, keep one emitter and call `Reset()` before
+each one (clearing or replacing the output string too). It makes the
+emitter behave as a new one with the same sink and options, and keeps its
+memory and its remembered keys (see below). Output that `Finish()` has not
+yet written to the sink is discarded. Setting up a new emitter is
+noticeable for small documents: a 48-byte mapping took 270 ns with a new
+emitter and 100 ns with `Reset()`, and a 313-byte one 930 and 630 ns.
 
 Mapping keys usually repeat: a binding that serializes many objects of the
 same shape writes the same property names again and again. Two things make

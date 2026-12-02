@@ -688,6 +688,22 @@ class Emitter {
     return ok_;
   }
 
+  // Starts over as if newly constructed (same sink and options), keeping
+  // allocated memory and remembered keys for reuse. For emitting many small
+  // documents: setting up an emitter costs about as much as writing a short
+  // document. Output not yet written to the sink is discarded.
+  void Reset() {
+    result_ = EmitResult();
+    ok_ = true;
+    stack_.clear();
+    out_len_ = 0;
+    column_ = 0;
+    line_has_content_ = false;
+    pending_space_ = false;
+    ascii_only_ = true;
+    documents_ = 0;
+  }
+
   const EmitResult& result() const { return result_; }
   // True if everything written so far is ASCII (useful for creating a
   // one-byte string from the output).

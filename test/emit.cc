@@ -1005,6 +1005,139 @@ static void SuiteRoundTrip(const fs::path& root, bool verbose) {
          std::size(option_sets), failed);
 }
 
+// Reset() makes an emitter behave as a new one with the same sink and
+// options: after documents of every kind, after errors and in the middle of
+// a document, the next document must come out exactly as from a fresh
+// emitter (output, error and ascii_only()).
+static void TestReset() {
+  using Doc = void (*)(Emitter&);
+  const Doc docs[] = {
+      [](Emitter& e) {
+        e.BeginMapping();
+        e.String("name");
+        e.String("app");
+        e.String("ports");
+        e.BeginSequence(igname::CollectionStyle::kFlow);
+        e.Int(80);
+        e.Int(443);
+        e.EndSequence();
+        e.String("text");
+        e.String("line one\nline two\n");
+        e.EndMapping();
+      },
+      [](Emitter& e) { e.String("caf\xC3\xA9"); },
+      [](Emitter& e) {
+        e.BeginSequence();
+        e.Double(1.5);
+        e.Null();
+        e.Bool(true);
+        e.String("yes");
+        e.Alias("a");
+        e.EndSequence();
+      },
+      [](Emitter& e) {  // two documents
+        e.String("one");
+        e.BeginMapping();
+        e.String("k", {"anchor", "tag:yaml.org,2002:str"});
+        e.BeginMapping();
+        e.EndMapping();
+        e.EndMapping();
+      },
+      [](Emitter& e) {
+        e.BeginDocument();
+        e.String("explicit");
+        e.EndDocument();
+      },
+      [](Emitter& e) {  // compact nested sequences
+        e.BeginSequence();
+        e.BeginSequence();
+        e.Int(1);
+        e.BeginSequence();
+        e.Int(2);
+        e.EndSequence();
+        e.EndSequence();
+        e.EndSequence();
+      },
+      [](Emitter& e) { e.String("\xC3"); },  // error: invalid UTF-8
+      [](Emitter& e) {                       // error: invalid state
+        e.BeginMapping();
+        e.EndSequence();
+      },
+      [](Emitter& e) {  // error: too deep
+        for (int i = 0; i < 600; ++i) e.BeginSequence();
+      },
+      [](Emitter& e) {  // unfinished (Finish() reports the error)
+        e.BeginMapping();
+        e.String("key");
+      },
+  };
+  igname::EmitOptions indented;
+  indented.indent = 4;
+  indented.explicit_document_start = true;
+  for (const igname::EmitOptions& options : {igname::EmitOptions(), indented}) {
+    std::string out;
+    Emitter reused(&out, options);
+    // Every document after every other one (including itself).
+    for (Doc before : docs) {
+      for (Doc doc : docs) {
+        out.clear();
+        reused.Reset();
+        before(reused);
+        reused.Finish();
+        out.clear();
+        reused.Reset();
+        doc(reused);
+        const bool ok = reused.Finish();
+        std::string want;
+        Emitter fresh(&want, options);
+        doc(fresh);
+        const bool fresh_ok = fresh.Finish();
+        EXPECT(ok == fresh_ok);
+        EXPECT(reused.result().error == fresh.result().error);
+        EXPECT(reused.ascii_only() == fresh.ascii_only());
+        EXPECT_STR(out, want);
+      }
+    }
+    // In the middle of a document, with a partial line and indentation left
+    // over (nothing has been written to the sink yet).
+    const Doc partial[] = {
+        [](Emitter& e) {
+          e.BeginMapping();
+          e.String("half");
+          e.BeginSequence();
+        },
+        [](Emitter& e) {
+          e.BeginMapping();
+          e.String("a");
+          e.BeginMapping();
+          e.String("b");
+          e.BeginSequence();
+          e.BeginSequence();
+          e.String("deep");
+        },
+        [](Emitter& e) {
+          e.BeginSequence(igname::CollectionStyle::kFlow);
+          e.String("flow");
+        },
+    };
+    for (Doc before : partial) {
+      for (Doc doc : docs) {
+        out.clear();
+        reused.Reset();
+        before(reused);
+        reused.Reset();
+        doc(reused);
+        reused.Finish();
+        std::string want;
+        Emitter fresh(&want, options);
+        doc(fresh);
+        fresh.Finish();
+        EXPECT_STR(out, want);
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   TestScalarStyles();
   TestLiterals();
@@ -1019,6 +1152,7 @@ int main(int argc, char** argv) {
   TestAnalyzeStringSkip();
   TestPreparedKeys();
   TestKeyCache();
+  TestReset();
   bool verbose = false;
   for (int i = 1; i < argc; ++i) {
     if (std::string_view(argv[i]) == "-v") verbose = true;
