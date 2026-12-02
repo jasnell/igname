@@ -562,6 +562,141 @@ static void TestErrors() {
   EXPECT(f.result().error == EmitError::kSinkFailed);
 }
 
+// Output larger than the emitter's buffer, and writes larger than half of
+// it, which go to the sink directly.
+static void TestLargeOutput() {
+  // Reads `out` back and returns the value of key "k".
+  auto value_of = [](const std::string& out, std::string* value) {
+    struct H : igname::BaseHandler {
+      std::string* v;
+      int n = 0;
+      bool OnScalar(std::string_view s, igname::ScalarStyle,
+                    const igname::NodeInfo&) {
+        if (n++ == 1) v->assign(s);
+        return true;
+      }
+    } h;
+    h.v = value;
+    return static_cast<bool>(igname::Parse(out, h));
+  };
+  const std::string big(100000, 'a');
+  EXPECT_STR(EmitValue(big), "k: " + big + "\n");
+  std::string lines;
+  for (int i = 0; i < 20000; ++i) lines += "line " + std::to_string(i) + "\n";
+  std::string v;
+  EXPECT(value_of(EmitValue(lines), &v) && v == lines);
+  // A keep literal with more trailing line breaks than the buffer holds.
+  const std::string breaks = "x" + std::string(70000, '\n');
+  EXPECT(value_of(EmitValue(breaks), &v) && v == breaks);
+  const std::string quoted = std::string(40000, 'b') + "'" + big;
+  EXPECT(value_of(EmitValue(quoted), &v) && v == quoted);
+  // Chunked output matches, and arrives in chunks of at most 64 KiB (except
+  // for single large writes).
+  struct ChunkSink {
+    std::string* out;
+    size_t* max_chunk;
+    size_t* writes;
+    bool Write(const char* d, size_t n) {
+      out->append(d, n);
+      if (n > *max_chunk) *max_chunk = n;
+      ++*writes;
+      return true;
+    }
+  };
+  auto many = [](auto& e) {
+    e.BeginSequence();
+    for (int i = 0; i < 50000; ++i) {
+      e.BeginMapping();
+      e.String("id");
+      e.Int(i);
+      e.String("name");
+      e.String("item " + std::to_string(i));
+      e.EndMapping();
+    }
+    e.EndSequence();
+    return e.Finish();
+  };
+  std::string direct, chunked;
+  size_t max_chunk = 0, writes = 0;
+  {
+    Emitter e(&direct);
+    EXPECT(many(e));
+  }
+  {
+    igname::Emitter<ChunkSink> e{ChunkSink{&chunked, &max_chunk, &writes}};
+    EXPECT(many(e));
+  }
+  EXPECT(direct.size() > (1u << 20));
+  EXPECT(chunked == direct);
+  EXPECT(max_chunk <= (64u << 10));
+  EXPECT(writes > 10);
+  // A sink that fails after some output.
+  struct FailLater {
+    size_t* left;
+    bool Write(const char*, size_t n) {
+      if (n > *left) return false;
+      *left -= n;
+      return true;
+    }
+  };
+  size_t left = 100000;
+  igname::Emitter<FailLater> f{FailLater{&left}};
+  EXPECT(!many(f));
+  EXPECT(f.result().error == igname::EmitError::kSinkFailed);
+}
+
+// MayResolveToNonString() must accept every first character of a plain
+// scalar that the core schema resolves to something other than a string.
+static void TestNonStringPrefilter() {
+  const char* suffixes[] = {"", "1", "0", ".5", "e3", "x1F", "o17", "inf",
+                            "Inf", "nan", "ull", "ULL", "rue", "RUE", "alse",
+                            "ALSE", "~", ".", "_1", "b1"};
+  for (int c = 0; c < 256; ++c) {
+    for (const char* suffix : suffixes) {
+      const std::string s = std::string(1, static_cast<char>(c)) + suffix;
+      if (igname::ResolvePlainScalar(s).kind != igname::ScalarKind::kString) {
+        EXPECT(igname::detail::MayResolveToNonString(static_cast<char>(c)));
+      }
+    }
+  }
+}
+
+// AnalyzeString() skips 8 bytes at a time in long strings. Every byte, and
+// every pair of bytes, must be seen the same wherever it falls; strings of 3
+// or 4 bytes only take the byte-at-a-time path.
+static void TestAnalyzeStringSkip() {
+  const auto same = [](const igname::detail::StringAnalysis& a,
+                       const igname::detail::StringAnalysis& b) {
+    return a.plain_block == b.plain_block && a.plain_flow == b.plain_flow &&
+           a.newline == b.newline && a.escape == b.escape &&
+           a.non_ascii == b.non_ascii;
+  };
+  bool ok = true;
+  for (int c = 0; c < 256 && ok; ++c) {
+    const std::string mid(1, static_cast<char>(c));
+    const auto want = igname::detail::AnalyzeString("a" + mid + "a");
+    for (size_t k = 1; k < 20 && ok; ++k) {
+      for (size_t m = 1; m < 20 && ok; ++m) {
+        ok = same(igname::detail::AnalyzeString(std::string(k, 'a') + mid +
+                                                std::string(m, 'a')),
+                  want);
+      }
+    }
+  }
+  for (int c = 0; c < 256 && ok; ++c) {
+    for (int d = 0; d < 256 && ok; ++d) {
+      const std::string mid = {static_cast<char>(c), static_cast<char>(d)};
+      const auto want = igname::detail::AnalyzeString("a" + mid + "a");
+      for (size_t k = 1; k < 10 && ok; ++k) {
+        ok = same(igname::detail::AnalyzeString(std::string(k, 'a') + mid +
+                                                std::string(17 - k, 'a')),
+                  want);
+      }
+    }
+  }
+  EXPECT(ok);
+}
+
 static void TestStringRoundTrips() {
   const char* strings[] = {
       "", "a", "true", "False", "NULL", "~", "-", "--", "---", "- -", "?",
@@ -683,6 +818,9 @@ int main(int argc, char** argv) {
   TestDocuments();
   TestErrors();
   TestStringRoundTrips();
+  TestLargeOutput();
+  TestNonStringPrefilter();
+  TestAnalyzeStringSkip();
   bool verbose = false;
   for (int i = 1; i < argc; ++i) {
     if (std::string_view(argv[i]) == "-v") verbose = true;

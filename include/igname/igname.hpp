@@ -189,6 +189,7 @@ enum : uint16_t {
   kFlowSkipStop = 1 << 8,   // characters of interest when skipping flow
   kQuoteStop = 1 << 9,      // ' and \n
   kDoubleQuoteStop = 1 << 10,  // " \\ and \n
+  kNonStringStart = 1 << 11,   // may start a non-string plain scalar
 };
 
 struct CharTable {
@@ -217,6 +218,10 @@ struct CharTable {
     }
     for (char c : std::string_view("[]{}\"'#\n")) {
       bits[static_cast<uint8_t>(c)] |= kFlowSkipStop;
+    }
+    // The first characters ResolvePlainScalar() switches on.
+    for (char c : std::string_view("~nNtTfF-+.0123456789")) {
+      bits[static_cast<uint8_t>(c)] |= kNonStringStart;
     }
     for (char c : std::string_view("'\n")) {
       bits[static_cast<uint8_t>(c)] |= kQuoteStop;
@@ -2151,6 +2156,13 @@ inline int CoreBool(std::string_view s) {
   return -1;
 }
 
+}  // namespace detail
+
+namespace detail {
+// True if a plain scalar starting with `c` may resolve to something other
+// than a string under the core schema (the cases of ResolvePlainScalar's
+// switch below; keep kNonStringStart in sync with them).
+inline bool MayResolveToNonString(char c) { return Has(c, kNonStringStart); }
 }  // namespace detail
 
 inline ScalarValue ResolvePlainScalar(std::string_view s) {

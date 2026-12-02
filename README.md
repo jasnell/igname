@@ -171,9 +171,11 @@ a key are indented (default yes), whether to escape all non-ASCII characters
 for ASCII-only output, whether to quote the YAML 1.1 types, and explicit
 `---` / `...` markers.
 
-The emitter writes into a `std::string` directly, or to any type with a
-`bool Write(const char* data, size_t size)` method (`Emitter<MySink>`), in
-64 KiB chunks. `ascii_only()` reports whether the output so far is pure
+The emitter writes to a `std::string`, or to any type with a
+`bool Write(const char* data, size_t size)` method (`Emitter<MySink>`). It
+buffers the output and writes it in chunks of up to 64 KiB; a piece of text
+longer than 32 KiB (a long scalar or literal line) is passed through in a
+call of its own. `ascii_only()` reports whether the output so far is pure
 ASCII, which lets a binding create a one-byte string without scanning it.
 
 The emitter is also a parser handler, so `igname::Parse(input, emitter)`
@@ -232,10 +234,10 @@ optional dependencies, MiB/s, best of 10 (run to run variation is about
 
 | Input | events | resolve | tree | format | emit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Kubernetes manifests | 562 | 466 | 206 | 227 | 359 |
-| CI workflows | 568 | 492 | 218 | 231 | 420 |
-| JSON-like flow data | 342 | 249 | 109 | 144 | 204 |
-| Text (quoted, folded and literal scalars) | 1445 | 1289 | 842 | 573 | 1088 |
+| Kubernetes manifests | 572 | 474 | 197 | 254 | 391 |
+| CI workflows | 586 | 489 | 214 | 255 | 467 |
+| JSON-like flow data | 336 | 244 | 88 | 158 | 226 |
+| Text (quoted, folded and literal scalars) | 1409 | 1420 | 562 | 650 | 1175 |
 
 Building values costs more than parsing: in an embedding such as a
 JavaScript binding, object creation is likely to dominate. Emitting costs
@@ -276,10 +278,10 @@ a tree of heap-allocated nodes, more work than rapidyaml's flat tree):
 
 | Input | libyaml | rapidyaml, new tree | rapidyaml, reused tree | igname, events | igname, tree |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Kubernetes manifests | 85 | 114 | 311 | 562 | 206 |
-| CI workflows | 85 | 118 | 329 | 568 | 218 |
-| JSON-like flow data | 63 | 61 | 252 | 342 | 109 |
-| Text (quoted, folded and literal scalars) | 169 | 269 | 437 | 1445 | 842 |
+| Kubernetes manifests | 85 | 113 | 326 | 572 | 197 |
+| CI workflows | 87 | 116 | 342 | 586 | 214 |
+| JSON-like flow data | 63 | 59 | 287 | 336 | 88 |
+| Text (quoted, folded and literal scalars) | 159 | 268 | 406 | 1409 | 562 |
 | Non-ASCII text (5 MiB) | 96 | | | 343 (983 with simdutf) | |
 
 **Emitting** (MiB/s of output). libyaml emits events that were parsed
@@ -289,10 +291,10 @@ beforehand (outside the timed region). rapidyaml emits its tree with
 
 | Input | libyaml | rapidyaml | igname |
 | --- | ---: | ---: | ---: |
-| Kubernetes manifests | 125 | 821 | 359 |
-| CI workflows | 133 | 855 | 420 |
-| JSON-like flow data | 101 | 458 | 204 |
-| Text (quoted, folded and literal scalars) | 121 | 1426 | 1088 |
+| Kubernetes manifests | 134 | 736 | 391 |
+| CI workflows | 134 | 757 | 467 |
+| JSON-like flow data | 104 | 444 | 226 |
+| Text (quoted, folded and literal scalars) | 121 | 1480 | 1175 |
 
 **Reformatting** (parse and emit, MiB/s of input). libyaml passes each
 parsed event to `yaml_emitter_emit()`; rapidyaml parses into a reused tree
@@ -300,10 +302,10 @@ and emits it; igname parses with the emitter as the handler (`format`):
 
 | Input | libyaml | rapidyaml | igname |
 | --- | ---: | ---: | ---: |
-| Kubernetes manifests | 51 | 208 | 227 |
-| CI workflows | 52 | 239 | 231 |
-| JSON-like flow data | 38 | 168 | 144 |
-| Text (quoted, folded and literal scalars) | 66 | 321 | 573 |
+| Kubernetes manifests | 52 | 218 | 254 |
+| CI workflows | 52 | 246 | 255 |
+| JSON-like flow data | 39 | 173 | 158 |
+| Text (quoted, folded and literal scalars) | 66 | 322 | 650 |
 
 The output sizes are similar: within about 10% of each other and of the
 input, except for the JSON-like corpus (8.4 MB of input). igname writes it
@@ -384,30 +386,35 @@ corpus). rapidyaml also parses in place, so it needs a writable copy of the
 input unless the caller already has one; that copy is not counted here.
 
 **Emitting.** With the output discarded, the emitters' own working memory
-is small and does not grow with the document: about 125-180 KiB for igname
-(its 64 KiB output buffer and scratch space for scalars), about 120 KiB for
+is small and does not grow with the document: about 96 KiB for igname
+(its output buffer, at most 64 KiB, and scratch space for scalars; 5 KiB
+for a 3 KB document), about 120 KiB for
 libyaml (which also makes 2.4 to 3.7 million allocations for the events it
 consumes), and 4 KiB for rapidyaml writing to a `FILE*`.
 
 When the output is a `std::string`, the string dominates. rapidyaml sizes
 it exactly (it measures the output, then emits into one allocation), so its
-peak equals the output size. igname appends to the string, which grows by
-doubling, so the old and new buffers briefly coexist: the peak was 23 MiB
-for 8 MiB of output, about 2.8 times the output. A sink that writes the
-output elsewhere in chunks (for example a binding that creates the
-JavaScript string from them) avoids this.
+peak equals the output size. igname appends to the string in chunks of up
+to 64 KiB, and the string grows by doubling, so the old and new buffers
+briefly coexist. The peak therefore depends on where the output size falls
+between powers of two: 12 MiB for 8.3 MB of output (1.5 times), but 24 MiB
+for the CI workflow corpus, whose 8.4 MB of output just exceeds 8 MiB (2.9
+times). Reserving the string, or a sink that writes the output elsewhere in
+chunks (for example a binding that creates the JavaScript string from
+them), avoids this.
 
 **Reformatting** (parse and emit into a `std::string`), peak as a multiple
 of the input:
 
 | Input | libyaml | rapidyaml | igname |
 | --- | ---: | ---: | ---: |
-| Kubernetes manifests | 2.4x | 13.5x | 2.8x |
-| JSON-like flow data | 3.0x | 27.0x | 1.4x |
-| Text | 1.5x | 3.4x | 2.0x |
+| Kubernetes manifests | 2.4x | 13.5x | 1.5x |
+| JSON-like flow data | 3.0x | 27.0x | 1.5x |
+| Text | 1.5x | 3.4x | 1.5x |
 
-libyaml and igname stream, so their peak is mostly the output string;
-rapidyaml holds the whole tree before it emits.
+libyaml and igname stream, so their peak is mostly the output string (and,
+as above, depends on how its growth falls; for the CI workflow corpus
+igname's peak was 3.0x); rapidyaml holds the whole tree before it emits.
 
 ## Behavior notes
 

@@ -38,6 +38,8 @@
 
 #include <charconv>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -87,7 +89,6 @@ struct Properties {
 };
 
 // Appends the output to a std::string.
-// (The emitter writes into the string directly, without buffering.)
 class StringSink {
  public:
   explicit StringSink(std::string* out) : out_(out) {}
@@ -95,7 +96,6 @@ class StringSink {
     out_->append(data, size);
     return true;
   }
-  std::string* string() const { return out_; }
 
  private:
   std::string* out_;
@@ -144,12 +144,33 @@ inline StringAnalysis AnalyzeString(std::string_view s) {
       a.plain_block = a.plain_flow = false;
     }
   }
-  if (n >= 3 && (s.substr(0, 3) == "---" || s.substr(0, 3) == "...")) {
+  // Document markers, and the YAML 1.1 merge key "<<".
+  if ((first == '-' || first == '.') && n >= 3 && s[1] == first &&
+      s[2] == first) {
     a.plain_block = a.plain_flow = false;
   }
-  if (s == "<<") a.plain_block = a.plain_flow = false;  // YAML 1.1 merge key
+  if (n == 2 && first == '<' && s[1] == '<') {
+    a.plain_block = a.plain_flow = false;
+  }
   const auto* p = reinterpret_cast<const uint8_t*>(s.data());
   for (size_t i = 0; i < n; ++i) {
+    // Skip 8 bytes at a time while none can be special. The mask may flag
+    // extra bytes (tab, controls); the byte loop below sorts those out.
+    while (n - i >= 8) {
+      const uint64_t w = LoadWord(s.data() + i);
+      // Setting bit 5 maps '[' to '{' and ']' to '}'; the other bytes it
+      // maps onto ':', '#', ',', '{' or '}' are controls, special anyway.
+      const uint64_t v = w | (kOnes * 0x20);
+      const uint64_t m = (w & kHighs) | ((w - kOnes * 0x20) & ~w & kHighs) |
+                         MatchByte(w, '\x7F') | MatchByte(v, ':') |
+                         MatchByte(v, '#') | MatchByte(v, ',') |
+                         MatchByte(v, '{') | MatchByte(v, '}');
+      if (m) {
+        i += static_cast<size_t>(FirstByte(m));
+        break;
+      }
+      i += 8;
+    }
     while (i < n && !kSpecial.v[p[i]]) ++i;
     if (i == n) break;
     const uint8_t c = p[i];
@@ -194,13 +215,32 @@ inline StringAnalysis AnalyzeString(std::string_view s) {
 // string (booleans like yes/on, and number- or date-like text). Errs on the
 // side of quoting.
 inline bool IsYaml11Ambiguous(std::string_view s) {
-  static constexpr std::string_view kWords[] = {
-      "y",  "Y",  "yes", "Yes", "YES", "n",   "N",   "no",
-      "No", "NO", "on",  "On",  "ON",  "off", "Off", "OFF"};
-  for (std::string_view w : kWords) {
-    if (s == w) return true;
-  }
   if (s.empty()) return false;
+  // YAML 1.1 booleans: y, yes, n, no, on, off in lower, title and upper case.
+  if (s.size() <= 3) {
+    const auto is = [&](std::string_view w) {
+      return s == w;
+    };
+    switch (s[0]) {
+      case 'y':
+      case 'Y':
+        if (s.size() == 1 || is("yes") || is("Yes") || is("YES")) return true;
+        break;
+      case 'n':
+      case 'N':
+        if (s.size() == 1 || is("no") || is("No") || is("NO")) return true;
+        break;
+      case 'o':
+      case 'O':
+        if (is("on") || is("On") || is("ON") || is("off") || is("Off") ||
+            is("OFF")) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
   const auto digit = [](char c) { return c >= '0' && c <= '9'; };
   const char c0 = s[0];
   if (!(digit(c0) ||
@@ -268,11 +308,6 @@ class Emitter {
  public:
   explicit Emitter(Sink sink, const EmitOptions& options = {})
       : sink_(std::move(sink)), options_(options) {
-    if constexpr (kDirect) {
-      buf_ = sink_.string();
-    } else {
-      buf_ = &own_buf_;
-    }
     if (options_.indent < 1) options_.indent = 1;
     if (options_.indent > 9) options_.indent = 9;
   }
@@ -312,7 +347,7 @@ class Emitter {
       Text("...");
     }
     stack_.pop_back();
-    return Flush(false);
+    return ok_;
   }
 
   bool BeginSequence(CollectionStyle style = CollectionStyle::kBlock,
@@ -387,10 +422,11 @@ class Emitter {
       if (!EndDocument()) return false;
     }
     if (line_has_content_) {
-      buf_->push_back('\n');
+      Put('\n');
       line_has_content_ = false;
     }
-    return Flush(true);
+    FlushBuffer();
+    return ok_;
   }
 
   const EmitResult& result() const { return result_; }
@@ -464,10 +500,105 @@ class Emitter {
   };
 
   // --- Output ---------------------------------------------------------------
+  //
+  // Output goes to a buffer that grows to kMaxBuffer and is then written to
+  // the sink, so that the many small writes are cheap and the sink sees
+  // large chunks. Writes larger than half the buffer go to the sink
+  // directly (after what is buffered).
+
+  static constexpr size_t kMaxBuffer = 64 << 10;
+
+  // Copies n bytes. Short copies (most scalars and indentation) use
+  // overlapping fixed-size moves instead of a call to memcpy.
+  static void Copy(char* d, const char* s, size_t n) {
+    if (n >= 16) {
+      memcpy(d, s, n);
+    } else if (n >= 8) {
+      uint64_t a, b;
+      memcpy(&a, s, 8);
+      memcpy(&b, s + n - 8, 8);
+      memcpy(d, &a, 8);
+      memcpy(d + n - 8, &b, 8);
+    } else if (n >= 4) {
+      uint32_t a, b;
+      memcpy(&a, s, 4);
+      memcpy(&b, s + n - 4, 4);
+      memcpy(d, &a, 4);
+      memcpy(d + n - 4, &b, 4);
+    } else if (n > 0) {
+      d[0] = s[0];
+      d[n / 2] = s[n / 2];
+      d[n - 1] = s[n - 1];
+    }
+  }
+
+  static constexpr char kSpaces[] =
+      "                                                                ";
+  static constexpr size_t kMaxSpaces = sizeof(kSpaces) - 1;  // 64
+
+  // Returns space for n <= kMaxBuffer bytes at out_len_.
+  char* Room(size_t n) {
+    if (out_cap_ - out_len_ < n) MakeRoom(n);
+    return out_.get() + out_len_;
+  }
+
+  void MakeRoom(size_t n) {
+    if (out_len_ + n > kMaxBuffer) FlushBuffer();
+    if (out_cap_ - out_len_ >= n) return;
+    size_t cap = out_cap_ < 4096 ? 4096 : out_cap_ * 2;
+    while (cap < out_len_ + n) cap *= 2;
+    if (cap > kMaxBuffer) cap = kMaxBuffer;
+    std::unique_ptr<char[]> grown(new char[cap]);
+    if (out_len_ > 0) memcpy(grown.get(), out_.get(), out_len_);
+    out_ = std::move(grown);
+    out_cap_ = cap;
+  }
+
+  // Writes the buffer to the sink. After an error, output is discarded.
+  void FlushBuffer() {
+    if (out_len_ > 0 && ok_ && !sink_.Write(out_.get(), out_len_)) {
+      Error(EmitError::kSinkFailed, "sink write failed");
+    }
+    out_len_ = 0;
+  }
+
+  void Put(char c) {
+    *Room(1) = c;
+    ++out_len_;
+  }
+
+  void PutRepeated(char c, size_t n) {
+    while (n > 0) {
+      const size_t k = n < kMaxBuffer ? n : kMaxBuffer;
+      memset(Room(k), c, k);
+      out_len_ += k;
+      n -= k;
+    }
+  }
+
+  void PutBytes(const char* data, size_t n) {
+    if (n == 0) return;
+    if (n > kMaxBuffer / 2) {
+      FlushBuffer();
+      if (ok_ && !sink_.Write(data, n)) {
+        Error(EmitError::kSinkFailed, "sink write failed");
+      }
+      return;
+    }
+    memcpy(Room(n), data, n);
+    out_len_ += n;
+  }
 
   void Newline(int indent) {
-    buf_->push_back('\n');
-    buf_->append(static_cast<size_t>(indent), ' ');
+    const auto n = static_cast<size_t>(indent);
+    char* d = Room(n + 1);
+    d[0] = '\n';
+    if (n <= kMaxSpaces) {
+      Copy(d + 1, kSpaces, n);
+    } else {
+      memset(d + 1, ' ', n);
+    }
+    out_len_ += n + 1;
     column_ = indent;
     line_has_content_ = false;
     pending_space_ = false;
@@ -478,39 +609,31 @@ class Emitter {
     if (line_has_content_) {
       Newline(indent);
     } else if (column_ < indent) {
-      buf_->append(static_cast<size_t>(indent - column_), ' ');
+      PutRepeated(' ', static_cast<size_t>(indent - column_));
       column_ = indent;
     }
   }
 
   void Text(std::string_view s) {
-    if (pending_space_) {
-      buf_->push_back(' ');
-      ++column_;
-      pending_space_ = false;
+    const size_t n = s.size();
+    const size_t space = pending_space_ ? 1 : 0;
+    if (out_cap_ - out_len_ >= n + space && n > 0) {  // the common case
+      char* d = out_.get() + out_len_;
+      if (space) *d++ = ' ';
+      Copy(d, s.data(), n);
+      out_len_ += n + space;
+    } else {
+      if (space) Put(' ');
+      PutBytes(s.data(), n);
     }
-    buf_->append(s);
-    column_ += static_cast<int>(s.size());
+    column_ += static_cast<int>(n + space);
+    pending_space_ = false;
     line_has_content_ = true;
   }
 
   void Indicator(std::string_view s) {
     Text(s);
     pending_space_ = true;
-  }
-
-  bool Flush(bool force) {
-    if constexpr (kDirect) {
-      (void)force;
-      return true;
-    }
-    if (buf_->empty() || (!force && buf_->size() < (64u << 10))) return true;
-    if (!sink_.Write(buf_->data(), buf_->size())) {
-      buf_->clear();
-      return Error(EmitError::kSinkFailed, "sink write failed");
-    }
-    buf_->clear();
-    return true;
   }
 
   bool Error(EmitError error, const char* message) {
@@ -617,7 +740,7 @@ class Emitter {
       f.explicit_key = false;
       f.key_alias = false;
     }
-    return Flush(false);
+    return ok_;
   }
 
   bool BeginCollection(bool mapping, CollectionStyle style,
@@ -745,6 +868,11 @@ class Emitter {
 
   // Writes the anchor and tag, if any. Returns true if anything was written.
   bool WriteProperties(const Properties& props) {
+    if (props.anchor.empty() && props.tag.empty()) return false;  // common
+    return WriteAnchorAndTag(props);
+  }
+
+  bool WriteAnchorAndTag(const Properties& props) {
     bool any = false;
     if (!props.anchor.empty()) {
       tag_text_.assign("&");
@@ -843,7 +971,10 @@ class Emitter {
     if (!(slot.flow ? a.plain_flow : a.plain_block)) return false;
     if (options_.escape_non_ascii && a.non_ascii) return false;
     if (mode == Mode::kString) {
-      if (ResolvePlainScalar(value).kind != ScalarKind::kString) return false;
+      if (detail::MayResolveToNonString(value[0]) &&
+          ResolvePlainScalar(value).kind != ScalarKind::kString) {
+        return false;
+      }
       if (options_.quote_yaml11 && detail::IsYaml11Ambiguous(value)) {
         return false;
       }
@@ -920,10 +1051,11 @@ class Emitter {
     while (start < body.size()) {
       size_t end = body.find('\n', start);
       if (end == std::string_view::npos) end = body.size();
-      buf_->push_back('\n');
       if (end > start) {
-        buf_->append(static_cast<size_t>(indent), ' ');
-        buf_->append(body.substr(start, end - start));
+        Newline(indent);
+        PutBytes(body.data() + start, end - start);
+      } else {
+        Put('\n');
       }
       start = end + 1;
     }
@@ -932,7 +1064,7 @@ class Emitter {
     if (header.back() == '+') {
       // Keep the trailing line breaks: the line break after the header (if
       // there is no body) or after the last line, plus one per empty line.
-      buf_->append(body.empty() ? trailing + 1 : trailing, '\n');
+      PutRepeated('\n', body.empty() ? trailing + 1 : trailing);
       line_has_content_ = false;
       column_ = 0;
     }
@@ -1007,11 +1139,9 @@ class Emitter {
   EmitResult result_;
   bool ok_ = true;
   std::vector<Frame> stack_;
-  // The output not yet written to the sink (with StringSink, the sink's
-  // string itself).
-  static constexpr bool kDirect = std::is_same_v<Sink, StringSink>;
-  std::string own_buf_;
-  std::string* buf_;
+  std::unique_ptr<char[]> out_;  // output not yet written to the sink
+  size_t out_len_ = 0;
+  size_t out_cap_ = 0;
   std::string scratch_;     // the formatted scalar being written
   std::string number_;      // the formatted double being written
   std::string tag_text_;    // the formatted property being written
