@@ -348,6 +348,67 @@ How to read these numbers:
   values typically costs more than parsing, so the end-to-end difference in
   an application is much smaller than these ratios suggest.
 
+### Memory use
+
+Heap use was measured for the same libraries and corpora by replacing
+`malloc`, `free` and related functions with versions that count live bytes,
+the peak and the number of allocations. Measurements start after the input
+is loaded, so they show what each library needs beyond holding the input.
+*Peak* is the most memory in use at any point, *live* what is still
+allocated at the end. Sizes are for the 8 MiB corpora.
+
+**Parsing.** igname's parser does not allocate per event: parsing used at
+most 1 KiB and 5 allocations for any corpus. Its only allocations are a few
+buffers that are reused for the whole parse (for scalars that are not slices
+of the input, resolved tags and `%TAG` handles), and a copy of the input
+when it has to be transcoded from UTF-16 or UTF-32 or its CRLF line breaks
+normalized. libyaml also parses in constant memory (about 67 KiB) but
+allocates a copy of every scalar, anchor and tag: 2.6 to 4.2 allocations per
+event, 2.4 million for the Kubernetes corpus.
+
+**Trees.** rapidyaml parses into its own tree; igname builds none, so the
+igname row is the benchmark's `tree` handler, a stand-in for the values a
+binding creates (for a JavaScript binding, these live on the JavaScript
+heap rather than in igname). Memory as a multiple of the input size:
+
+| Input | rapidyaml, new tree (live / peak) | rapidyaml, reserved tree | benchmark `tree` handler |
+| --- | ---: | ---: | ---: |
+| Kubernetes manifests | 9.0x / 13.5x | 11.6x / 17.4x | 10.8x |
+| JSON-like flow data | 18.0x / 27.0x | 12.1x | 15.9x |
+| Text | 2.3x / 3.4x | 3.2x | 2.9x |
+
+rapidyaml's peak exceeds its live size because its node array grows by
+reallocation. Reserving the tree with `estimate_tree_capacity()` avoids the
+growth, but the estimate can exceed what is needed (as for the Kubernetes
+corpus). rapidyaml also parses in place, so it needs a writable copy of the
+input unless the caller already has one; that copy is not counted here.
+
+**Emitting.** With the output discarded, the emitters' own working memory
+is small and does not grow with the document: about 125-180 KiB for igname
+(its 64 KiB output buffer and scratch space for scalars), about 120 KiB for
+libyaml (which also makes 2.4 to 3.7 million allocations for the events it
+consumes), and 4 KiB for rapidyaml writing to a `FILE*`.
+
+When the output is a `std::string`, the string dominates. rapidyaml sizes
+it exactly (it measures the output, then emits into one allocation), so its
+peak equals the output size. igname appends to the string, which grows by
+doubling, so the old and new buffers briefly coexist: the peak was 23 MiB
+for 8 MiB of output, about 2.8 times the output. A sink that writes the
+output elsewhere in chunks (for example a binding that creates the
+JavaScript string from them) avoids this.
+
+**Reformatting** (parse and emit into a `std::string`), peak as a multiple
+of the input:
+
+| Input | libyaml | rapidyaml | igname |
+| --- | ---: | ---: | ---: |
+| Kubernetes manifests | 2.4x | 13.5x | 2.8x |
+| JSON-like flow data | 3.0x | 27.0x | 1.4x |
+| Text | 1.5x | 3.4x | 2.0x |
+
+libyaml and igname stream, so their peak is mostly the output string;
+rapidyaml holds the whole tree before it emits.
+
 ## Behavior notes
 
 * igname is an event parser: it does not detect duplicate mapping keys or
