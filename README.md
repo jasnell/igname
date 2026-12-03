@@ -465,6 +465,7 @@ igname's peak was 3.0x); rapidyaml holds the whole tree before it emits.
   looks for the `:` of an implicit key within 4096 bytes.
 * Characters that YAML excludes from streams but that are harmless to
   process (C1 controls, DEL, U+FFFE and U+FFFF) are accepted.
+* Inputs of 2 GiB or more fail with `Error::kInputTooLarge`.
 * `%YAML 1.x` directives are accepted for any minor version; other major
   versions are rejected.
 

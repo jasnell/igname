@@ -105,6 +105,7 @@ enum class Error : uint8_t {
   kSyntax,            // the input is not valid YAML
   kDepthExceeded,     // nesting exceeded ParseOptions::max_depth
   kAborted,           // a handler method returned false
+  kInputTooLarge,     // the input is 2 GiB or larger
 };
 
 struct Result {
@@ -2261,9 +2262,21 @@ template <typename Handler>
 Result Parse(std::string_view input, Handler& handler,
              const ParseOptions& options) {
   Result result;
+  // Columns, indentation and runs of line breaks are counted in ints.
+  // (Transcoding UTF-16 can make the text longer than the input.)
+  constexpr size_t kMaxInput = size_t{1} << 31;
+  auto too_large = [&result] {
+    result.error = Error::kInputTooLarge;
+    result.message = "the input is 2 GiB or larger";
+    result.line = 1;
+    result.column = 1;
+    return result;
+  };
+  if (input.size() >= kMaxInput) return too_large();
   std::string storage;
   std::string_view text;
   if (!detail::PrepareInput(input, &storage, &text, &result)) return result;
+  if (text.size() >= kMaxInput) return too_large();
   detail::Parser<Handler> parser(text, handler, options);
   return parser.Run();
 }

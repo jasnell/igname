@@ -146,6 +146,15 @@ static void TestErrors() {
   EXPECT(!r);
   Events("*a &b\n", &r);
   EXPECT(!r);
+
+  // Inputs of 2 GiB or more are rejected before they are read (the view
+  // below is longer than its buffer, which is never read).
+  const char small[8] = "a: 1\n";
+  igname::BaseHandler h;
+  for (size_t size : {size_t{1} << 31, size_t{1} << 32, size_t{1} << 40}) {
+    r = igname::Parse(std::string_view(small, size), h);
+    EXPECT(r.error == igname::Error::kInputTooLarge);
+  }
 }
 
 struct AbortAfter : igname::BaseHandler {
