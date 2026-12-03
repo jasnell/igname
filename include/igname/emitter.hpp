@@ -886,6 +886,15 @@ class Emitter {
     pending_space_ = false;
   }
 
+  // Adds to the column. Only small columns matter (block indentation), and a
+  // line in a flow collection can be longer than an int counts: the column
+  // stops at kMaxColumn instead of overflowing.
+  void Advance(size_t n) {
+    const size_t column = static_cast<size_t>(column_) + n;
+    column_ = column < kMaxColumn ? static_cast<int>(column) : kMaxColumn;
+  }
+  static constexpr int kMaxColumn = 1 << 30;
+
   // Moves to a fresh line at `indent`, unless the current line is empty.
   void LineFor(int indent) {
     if (line_has_content_) {
@@ -908,7 +917,7 @@ class Emitter {
       if (space) Put(' ');
       PutBytes(s.data(), n);
     }
-    column_ += static_cast<int>(n + space);
+    Advance(n + space);
     pending_space_ = false;
     line_has_content_ = true;
   }
@@ -925,7 +934,7 @@ class Emitter {
     d[0] = ' ';
     d[k - 1] = c;
     out_len_ += static_cast<size_t>(k);
-    column_ += k;
+    Advance(static_cast<size_t>(k));
     pending_space_ = false;
     line_has_content_ = true;
   }
@@ -1237,7 +1246,7 @@ class Emitter {
       if (PlainAllowed(value, mode, a, slot)) {
         if (space) d[0] = ' ';
         out_len_ += n + space;
-        column_ += static_cast<int>(n + space);
+        Advance(n + space);
         pending_space_ = false;
         line_has_content_ = true;
         return NodeDone();
