@@ -646,6 +646,46 @@ static void TestLargeOutput() {
   EXPECT(f.result().error == igname::EmitError::kSinkFailed);
 }
 
+// With a raised max_depth, indentation can exceed the 64 KiB buffer.
+static void TestDeepIndentation() {
+  igname::EmitOptions opts;
+  opts.indent = 9;
+  opts.max_depth = 100000;
+  const int depth = 7300;  // the innermost key is indented by 65,691
+  std::string expected;
+  for (int i = 0; i < depth; ++i) {
+    expected += std::string(9 * i, ' ') + (i + 1 < depth ? "k:\n" : "k: v\n");
+  }
+  EXPECT_STR(Emit(
+                 [&](Emitter& e) {
+                   for (int i = 0; i < depth; ++i) {
+                     e.BeginMapping();
+                     e.String("k");
+                   }
+                   e.String("v");
+                   for (int i = 0; i < depth; ++i) e.EndMapping();
+                 },
+                 opts),
+             expected);
+  // Compact sequences ("- - - ...") and a literal scalar inside them.
+  opts = {};
+  opts.max_depth = 100000;
+  const int levels = 33000;
+  const std::string out = Emit(
+      [&](Emitter& e) {
+        for (int i = 0; i < levels; ++i) e.BeginSequence();
+        e.String("a\nb");
+        e.String("x");
+        for (int i = 0; i < levels; ++i) e.EndSequence();
+      },
+      opts);
+  std::string seq;
+  for (int i = 0; i < levels; ++i) seq += "- ";
+  const std::string body(2 * levels, ' ');
+  EXPECT_STR(out, seq + "|-\n" + body + "a\n" + body + "b\n" +
+                      std::string(2 * (levels - 1), ' ') + "- x\n");
+}
+
 // MayResolveToNonString() must accept every first character of a plain
 // scalar that the core schema resolves to something other than a string.
 static void TestNonStringPrefilter() {
@@ -1148,6 +1188,7 @@ int main(int argc, char** argv) {
   TestErrors();
   TestStringRoundTrips();
   TestLargeOutput();
+  TestDeepIndentation();
   TestNonStringPrefilter();
   TestAnalyzeStringSkip();
   TestPreparedKeys();

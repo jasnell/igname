@@ -866,14 +866,21 @@ class Emitter {
 
   void Newline(int indent) {
     const auto n = static_cast<size_t>(indent);
-    char* d = Room(n + 1);
-    d[0] = '\n';
-    if (n <= kMaxSpaces) {
-      Copy(d + 1, kSpaces, n);
+    if (n < kMaxBuffer) {
+      char* d = Room(n + 1);
+      d[0] = '\n';
+      if (n <= kMaxSpaces) {
+        Copy(d + 1, kSpaces, n);
+      } else {
+        memset(d + 1, ' ', n);
+      }
+      out_len_ += n + 1;
     } else {
-      memset(d + 1, ' ', n);
+      // Room() holds at most kMaxBuffer bytes, and deep nesting (with a
+      // raised max_depth) can indent by more.
+      Put('\n');
+      PutRepeated(' ', n);
     }
-    out_len_ += n + 1;
     column_ = indent;
     line_has_content_ = false;
     pending_space_ = false;
