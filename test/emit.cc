@@ -646,6 +646,41 @@ static void TestLargeOutput() {
   EXPECT(f.result().error == igname::EmitError::kSinkFailed);
 }
 
+// A sink that calls back into the emitter gets failed calls that change
+// nothing, instead of corrupting the buffer being written.
+static void TestReentrantSink() {
+  struct ReSink;
+  using ReEmitter = igname::Emitter<ReSink>;
+  struct ReSink {
+    std::string* out;
+    ReEmitter** emitter;
+    int* nested_ok;
+    bool Write(const char* d, size_t n) {
+      ReEmitter* e = *emitter;
+      if (e->String(std::string(30000, 'z'))) ++*nested_ok;
+      if (e->Double(1.5)) ++*nested_ok;
+      if (e->BeginSequence()) ++*nested_ok;
+      if (e->Finish()) ++*nested_ok;
+      e->Reset();
+      out->append(d, n);
+      return true;
+    }
+  };
+  std::string out;
+  ReEmitter* self = nullptr;
+  int nested_ok = 0;
+  ReEmitter e(ReSink{&out, &self, &nested_ok});
+  self = &e;
+  e.BeginSequence();
+  for (int i = 0; i < 5000; ++i) e.String(std::string(20, 'a'));
+  e.EndSequence();
+  EXPECT(e.Finish());
+  EXPECT(nested_ok == 0);
+  std::string expected;
+  for (int i = 0; i < 5000; ++i) expected += "- " + std::string(20, 'a') + "\n";
+  EXPECT(out == expected);
+}
+
 // With a raised max_depth, indentation can exceed the 64 KiB buffer.
 static void TestDeepIndentation() {
   igname::EmitOptions opts;
@@ -1189,6 +1224,7 @@ int main(int argc, char** argv) {
   TestStringRoundTrips();
   TestLargeOutput();
   TestDeepIndentation();
+  TestReentrantSink();
   TestNonStringPrefilter();
   TestAnalyzeStringSkip();
   TestPreparedKeys();

@@ -589,6 +589,7 @@ class Emitter {
     return Scalar(std::string_view(buf, r.ptr - buf), Mode::kTrusted, props);
   }
   bool Double(double value, const Properties& props = {}) {
+    if (!ok_) return false;  // number_ may be in use (see SinkWrite())
     number_.clear();
     detail::FormatDouble(value, &number_);
     return Scalar(number_, Mode::kTrusted, props);
@@ -693,6 +694,7 @@ class Emitter {
   // documents: setting up an emitter costs about as much as writing a short
   // document. Output not yet written to the sink is discarded.
   void Reset() {
+    if (in_sink_) return;  // see SinkWrite()
     result_ = EmitResult();
     ok_ = true;
     stack_.clear();
@@ -829,9 +831,21 @@ class Emitter {
     out_cap_ = cap;
   }
 
+  // Calls the sink. A sink must not call back into the emitter, whose buffer
+  // and state are in use: calls made from Write() fail (and Reset() does
+  // nothing) without changing anything.
+  bool SinkWrite(const char* data, size_t n) {
+    in_sink_ = true;
+    ok_ = false;
+    const bool written = sink_.Write(data, n);
+    ok_ = true;
+    in_sink_ = false;
+    return written;
+  }
+
   // Writes the buffer to the sink. After an error, output is discarded.
   void FlushBuffer() {
-    if (out_len_ > 0 && ok_ && !sink_.Write(out_.get(), out_len_)) {
+    if (out_len_ > 0 && ok_ && !SinkWrite(out_.get(), out_len_)) {
       Error(EmitError::kSinkFailed, "sink write failed");
     }
     out_len_ = 0;
@@ -855,7 +869,7 @@ class Emitter {
     if (n == 0) return;
     if (n > kMaxBuffer / 2) {
       FlushBuffer();
-      if (ok_ && !sink_.Write(data, n)) {
+      if (ok_ && !SinkWrite(data, n)) {
         Error(EmitError::kSinkFailed, "sink write failed");
       }
       return;
@@ -1536,6 +1550,7 @@ class Emitter {
   EmitOptions options_;
   EmitResult result_;
   bool ok_ = true;
+  bool in_sink_ = false;  // in a call to the sink (see SinkWrite())
   std::vector<Frame> stack_;
   std::unique_ptr<char[]> out_;  // output not yet written to the sink
   size_t out_len_ = 0;
