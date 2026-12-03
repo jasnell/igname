@@ -104,6 +104,7 @@ class StringSink {
     out_->append(data, size);
     return true;
   }
+  const std::string* string() const { return out_; }
 
  private:
   std::string* out_;
@@ -647,7 +648,11 @@ class Emitter {
     return Scalar(text, Mode::kRaw, props);
   }
   bool Alias(std::string_view anchor) {
-    if (!ok_ || !CheckAnchor(anchor)) return false;
+    if (!ok_) return false;
+    if (PointsIntoOutput(anchor)) [[unlikely]] {
+      return Alias(std::string(anchor));
+    }
+    if (!CheckAnchor(anchor)) return false;
     Frame* f;
     if (!Prepare(&f)) return false;
     alias_text_.assign("*");
@@ -841,6 +846,20 @@ class Emitter {
     ok_ = true;
     in_sink_ = false;
     return written;
+  }
+
+  // Whether `s` points into the string of a StringSink. Writing to the sink
+  // can move that string, so such arguments are copied first. (With other
+  // sinks, arguments must not point into the sink's output.)
+  bool PointsIntoOutput(std::string_view s) const {
+    if constexpr (std::is_same_v<Sink, StringSink>) {
+      const std::string& out = *sink_.string();
+      const auto p = reinterpret_cast<uintptr_t>(s.data());
+      const auto begin = reinterpret_cast<uintptr_t>(out.data());
+      return !s.empty() && p - begin <= out.capacity();
+    } else {
+      return false;
+    }
   }
 
   // Writes the buffer to the sink. After an error, output is discarded.
@@ -1066,7 +1085,13 @@ class Emitter {
 
   bool BeginCollection(bool mapping, CollectionStyle style,
                        const Properties& props) {
-    if (!ok_ || !CheckProperties(props)) return false;
+    if (!ok_) return false;
+    if (PointsIntoOutput(props.anchor) || PointsIntoOutput(props.tag))
+        [[unlikely]] {
+      const std::string anchor(props.anchor), tag(props.tag);
+      return BeginCollection(mapping, style, {anchor, tag});
+    }
+    if (!CheckProperties(props)) return false;
     if (stack_.size() > options_.max_depth) {
       return Error(EmitError::kDepthExceeded, "maximum depth exceeded");
     }
@@ -1234,7 +1259,13 @@ class Emitter {
   enum class Format : uint8_t { kPlain, kFormatted, kLiteral, kError };
 
   bool Scalar(std::string_view value, Mode mode, const Properties& props) {
-    if (!ok_ || !CheckProperties(props)) return false;
+    if (!ok_) return false;
+    if (PointsIntoOutput(value) || PointsIntoOutput(props.anchor) ||
+        PointsIntoOutput(props.tag)) [[unlikely]] {
+      const std::string v(value), anchor(props.anchor), tag(props.tag);
+      return Scalar(v, mode, {anchor, tag});
+    }
+    if (!CheckProperties(props)) return false;
     // With a tag, the tag decides the type, not the style.
     if (mode == Mode::kString && !props.tag.empty()) mode = Mode::kTagged;
     Frame* f;

@@ -681,6 +681,35 @@ static void TestReentrantSink() {
   EXPECT(out == expected);
 }
 
+// Arguments may point into the output string, which writing can move.
+static void TestArgumentsInOutput() {
+  // Writes a document made from `*src` (and its first bytes as anchor, tag
+  // and alias) to `out`. Each argument is a view of `*src` taken just before
+  // the call: when `src` is `out`, earlier calls may have moved it.
+  auto write = [](std::string* out, const std::string* src) {
+    auto text = [&](size_t pos, size_t n) {
+      return std::string_view(*src).substr(pos, n);
+    };
+    const size_t size = src->size();
+    Emitter e(out);
+    return e.BeginSequence(igname::CollectionStyle::kBlock,
+                           {text(0, 3), {}}) &&
+           e.String(text(0, size), {text(1, 2), text(0, 4)}) &&
+           e.Alias(text(0, 3)) && e.EndSequence() && e.Finish();
+  };
+  std::string out(100, 'p');
+  std::string expected = out;
+  // Each document holds all the output so far, so the string grows past
+  // what it can hold several times.
+  for (int i = 0; i < 14; ++i) {
+    const std::string copy = expected;
+    EXPECT(write(&expected, &copy));
+    EXPECT(write(&out, &out));
+  }
+  EXPECT(out.size() > (1u << 20));
+  EXPECT(out == expected);
+}
+
 // With a raised max_depth, indentation can exceed the 64 KiB buffer.
 static void TestDeepIndentation() {
   igname::EmitOptions opts;
@@ -1225,6 +1254,7 @@ int main(int argc, char** argv) {
   TestLargeOutput();
   TestDeepIndentation();
   TestReentrantSink();
+  TestArgumentsInOutput();
   TestNonStringPrefilter();
   TestAnalyzeStringSkip();
   TestPreparedKeys();
