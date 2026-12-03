@@ -646,6 +646,110 @@ static void TestLargeOutput() {
   EXPECT(f.result().error == igname::EmitError::kSinkFailed);
 }
 
+// A sink that calls back into the emitter gets failed calls that change
+// nothing, instead of corrupting the buffer being written.
+static void TestReentrantSink() {
+  struct ReSink;
+  using ReEmitter = igname::Emitter<ReSink>;
+  struct ReSink {
+    std::string* out;
+    ReEmitter** emitter;
+    int* nested_ok;
+    bool Write(const char* d, size_t n) {
+      ReEmitter* e = *emitter;
+      if (e->String(std::string(30000, 'z'))) ++*nested_ok;
+      if (e->Double(1.5)) ++*nested_ok;
+      if (e->BeginSequence()) ++*nested_ok;
+      if (e->Finish()) ++*nested_ok;
+      e->Reset();
+      out->append(d, n);
+      return true;
+    }
+  };
+  std::string out;
+  ReEmitter* self = nullptr;
+  int nested_ok = 0;
+  ReEmitter e(ReSink{&out, &self, &nested_ok});
+  self = &e;
+  e.BeginSequence();
+  for (int i = 0; i < 5000; ++i) e.String(std::string(20, 'a'));
+  e.EndSequence();
+  EXPECT(e.Finish());
+  EXPECT(nested_ok == 0);
+  std::string expected;
+  for (int i = 0; i < 5000; ++i) expected += "- " + std::string(20, 'a') + "\n";
+  EXPECT(out == expected);
+}
+
+// Arguments may point into the output string, which writing can move.
+static void TestArgumentsInOutput() {
+  // Writes a document made from `*src` (and its first bytes as anchor, tag
+  // and alias) to `out`. Each argument is a view of `*src` taken just before
+  // the call: when `src` is `out`, earlier calls may have moved it.
+  auto write = [](std::string* out, const std::string* src) {
+    auto text = [&](size_t pos, size_t n) {
+      return std::string_view(*src).substr(pos, n);
+    };
+    const size_t size = src->size();
+    Emitter e(out);
+    return e.BeginSequence(igname::CollectionStyle::kBlock,
+                           {text(0, 3), {}}) &&
+           e.String(text(0, size), {text(1, 2), text(0, 4)}) &&
+           e.Alias(text(0, 3)) && e.EndSequence() && e.Finish();
+  };
+  std::string out(100, 'p');
+  std::string expected = out;
+  // Each document holds all the output so far, so the string grows past
+  // what it can hold several times.
+  for (int i = 0; i < 14; ++i) {
+    const std::string copy = expected;
+    EXPECT(write(&expected, &copy));
+    EXPECT(write(&out, &out));
+  }
+  EXPECT(out.size() > (1u << 20));
+  EXPECT(out == expected);
+}
+
+// With a raised max_depth, indentation can exceed the 64 KiB buffer.
+static void TestDeepIndentation() {
+  igname::EmitOptions opts;
+  opts.indent = 9;
+  opts.max_depth = 100000;
+  const int depth = 7300;  // the innermost key is indented by 65,691
+  std::string expected;
+  for (int i = 0; i < depth; ++i) {
+    expected += std::string(9 * i, ' ') + (i + 1 < depth ? "k:\n" : "k: v\n");
+  }
+  EXPECT_STR(Emit(
+                 [&](Emitter& e) {
+                   for (int i = 0; i < depth; ++i) {
+                     e.BeginMapping();
+                     e.String("k");
+                   }
+                   e.String("v");
+                   for (int i = 0; i < depth; ++i) e.EndMapping();
+                 },
+                 opts),
+             expected);
+  // Compact sequences ("- - - ...") and a literal scalar inside them.
+  opts = {};
+  opts.max_depth = 100000;
+  const int levels = 33000;
+  const std::string out = Emit(
+      [&](Emitter& e) {
+        for (int i = 0; i < levels; ++i) e.BeginSequence();
+        e.String("a\nb");
+        e.String("x");
+        for (int i = 0; i < levels; ++i) e.EndSequence();
+      },
+      opts);
+  std::string seq;
+  for (int i = 0; i < levels; ++i) seq += "- ";
+  const std::string body(2 * levels, ' ');
+  EXPECT_STR(out, seq + "|-\n" + body + "a\n" + body + "b\n" +
+                      std::string(2 * (levels - 1), ' ') + "- x\n");
+}
+
 // MayResolveToNonString() must accept every first character of a plain
 // scalar that the core schema resolves to something other than a string.
 static void TestNonStringPrefilter() {
@@ -1148,6 +1252,9 @@ int main(int argc, char** argv) {
   TestErrors();
   TestStringRoundTrips();
   TestLargeOutput();
+  TestDeepIndentation();
+  TestReentrantSink();
+  TestArgumentsInOutput();
   TestNonStringPrefilter();
   TestAnalyzeStringSkip();
   TestPreparedKeys();
