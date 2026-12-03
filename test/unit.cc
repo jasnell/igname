@@ -12,6 +12,7 @@
 #include <string>
 
 #include "event_printer.h"
+#include "printable.h"
 
 static int failures = 0;
 static int checks = 0;
@@ -167,6 +168,64 @@ struct AbortAfter : igname::BaseHandler {
     return --remaining > 0;
   }
 };
+
+// DEL, C1 controls (but NEL), U+FFFE and U+FFFF are rejected outside quoted
+// scalars, and otherwise parse as printable characters do.
+static void TestNonPrintable() {
+  const char* const kNonPrintable[] = {"\x7F", "\xC2\x80", "\xC2\x9F",
+                                       "\xEF\xBF\xBE", "\xEF\xBF\xBF"};
+  for (const char* c : kNonPrintable) {
+    const std::string x(c);
+    // Allowed in quoted scalars (also in their slow paths, and as keys).
+    for (const std::string& ok :
+         {"a: \"" + x + "\"\n", "a: '" + x + "'\n", "\"" + x + "\": 1\n",
+          "a: \"x\\n" + x + "\"\n", "a: 'it''s " + x + "'\n",
+          "a: \"x\n  " + x + " y\"\n", "[\"" + x + "\", '" + x + "']\n",
+          "{'" + x + "': \"" + x + "\"}\n", "- \"" + x + x + "\"\n",
+          "a: 1\r\nb: \"x\r\n  " + x + "\"\r\n"}) {
+      igname::Result r;
+      const std::string events = Events(ok, &r);
+      EXPECT(r);
+      EXPECT_EQ(MakePrintable(events),
+                MakePrintable(Events(MakePrintable(ok))));
+    }
+    // Rejected everywhere else, at the character.
+    for (const std::string& bad :
+         {"a: 1 # " + x + "\n", "# " + x + "\na: 1\n", "a: b" + x + "\n",
+          x + ": 1\n", "a: &x" + x + " 1\n", "%FOO " + x + "\n--- a\n",
+          "a: |  # " + x + "\n  x\n", "a: |\n  " + x + "\n",
+          "a: >\n  b " + x + "\n", "[1, # " + x + "\n 2]\n",
+          "a: \"q\" # " + x + "\n", "a: 'q'\nb: c" + x + "\n"}) {
+      igname::Result r;
+      Events(bad, &r);
+      EXPECT(r.error == igname::Error::kInvalidCharacter);
+      Events(MakePrintable(bad), &r);
+      EXPECT(r);
+    }
+  }
+  // The position is the character's, in code points; one before a quoted
+  // scalar is reported before the scalar is accepted.
+  igname::Result r;
+  Events("k: 1\n\xC3\xA9\xC3\xA9: 1 # \x7F\nv: '\x7F'\n", &r);
+  EXPECT(r.error == igname::Error::kInvalidCharacter);
+  EXPECT_EQ(r.line, 2u);
+  EXPECT_EQ(r.column, 9u);
+  // Also after line breaks are normalized.
+  Events("k: 1\r\nv: 'a\r\n\r\n \x7F'\r\nw: b\x7F\r\n", &r);
+  EXPECT(r.error == igname::Error::kInvalidCharacter);
+  EXPECT_EQ(r.line, 5u);
+  EXPECT_EQ(r.column, 5u);
+  // NEL, U+00A0, U+FFFD and U+FEFF are printable.
+  Events("a: b\xC2\x85" "c\xC2\xA0 # \xEF\xBF\xBD \xEF\xBB\xBF\n", &r);
+  EXPECT(r);
+  // UTF-16 and UTF-32 input is checked after transcoding.
+  Events(std::string("\xFF\xFE" "a\0:\0 \0\x7F\0", 10), &r);
+  EXPECT(r.error == igname::Error::kInvalidCharacter);
+  Events(std::string("a\0\0\0:\0\0\0 \0\0\0\x80\0\0\0", 16), &r);
+  EXPECT(r.error == igname::Error::kInvalidCharacter);
+  Events(std::string("\xFF\xFE" "a\0:\0 \0'\0\xFE\xFF'\0", 14), &r);
+  EXPECT(r);
+}
 
 static void TestAbort() {
   AbortAfter handler(2);
@@ -421,6 +480,7 @@ int main() {
   TestEncodings();
   TestLineBreaks();
   TestErrors();
+  TestNonPrintable();
   TestAbort();
   TestDepth();
   TestZeroCopyAndMarks();

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "canonical.h"
+#include "printable.h"
 
 namespace {
 
@@ -139,6 +140,28 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   } else {
     CHECK(result.line >= 1 && result.column >= 1);
     CHECK(result.message != nullptr && result.message[0] != '\0');
+  }
+  // Characters allowed only in quoted scalars: when the input is accepted,
+  // replacing them with printable ones (in the UTF-8 text the parser sees)
+  // changes nothing else.
+  if (result) {
+    std::string storage;
+    std::string_view text;
+    bool non_printable = false;
+    igname::Result prepared;
+    CHECK(igname::detail::PrepareInput(input, &storage, &text, &non_printable,
+                                       &prepared));
+    const std::string printable = MakePrintable(std::string(text));
+    CHECK(non_printable == (printable != text));
+    if (non_printable) {
+      Canonical events, printable_events;
+      igname::Parse(text, events, options);
+      const igname::Result r =
+          igname::Parse(printable, printable_events, options);
+      CHECK(r);
+      // (Escapes in quoted scalars can produce these characters too.)
+      CHECK(MakePrintable(events.out) == MakePrintable(printable_events.out));
+    }
   }
   return 0;
 }
