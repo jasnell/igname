@@ -2,6 +2,15 @@
 // encodings, error reporting, limits, the handler contract and the core
 // schema.
 
+// AIX and older versions of glibc define major() and minor() as macros in
+// system headers. The library must compile with them.
+#ifndef major
+#define major(dev) (dev)
+#endif
+#ifndef minor
+#define minor(dev) (dev)
+#endif
+
 #include <igname/igname.hpp>
 
 #include <algorithm>
