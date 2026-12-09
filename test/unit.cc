@@ -2,6 +2,22 @@
 // encodings, error reporting, limits, the handler contract and the core
 // schema.
 
+// AIX and older versions of glibc define major() and minor() as macros in
+// system headers. The library must compile with them. Include
+// <sys/types.h> first so systems that declare them as functions instead
+// (macOS) see the real declarations before the test macros exist.
+#if defined(__has_include)
+#if __has_include(<sys/types.h>)
+#include <sys/types.h>
+#endif
+#endif
+#ifndef major
+#define major(dev) (dev)
+#endif
+#ifndef minor
+#define minor(dev) (dev)
+#endif
+
 #include <igname/igname.hpp>
 
 #include <algorithm>
